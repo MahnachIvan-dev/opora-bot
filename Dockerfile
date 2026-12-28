@@ -2,15 +2,15 @@ FROM node:22-alpine
 
 RUN apk add --no-cache postgresql-client tzdata
 
-WORKDIR /app
+WORKDIR /opt/opora
 
 COPY package.json ./
-RUN npm install
+RUN npm install --include=dev
 
 COPY tsconfig.json 001_init.sql ./
 COPY src ./src
 
-RUN npm run build
+RUN ls -la src && npm run build && ls -la dist && test -f dist/index.js
 
 EXPOSE 3000
 

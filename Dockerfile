@@ -1,7 +1,6 @@
 FROM node:22-alpine
 
-# postgresql16-client нужен для ежедневного и еженедельного pg_dump
-RUN apk add --no-cache postgresql16-client tzdata
+RUN apk add --no-cache postgresql-client tzdata
 
 WORKDIR /app
 

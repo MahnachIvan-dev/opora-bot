@@ -2,7 +2,7 @@ import http from "node:http";
 import pg from "pg";
 import { Bot, webhookCallback } from "grammy";
 import { config } from "./config.js";
-import { createOrderFlow, closeOrder, finalizeTopicWithRating } from "./orders.js";
+import { createOrderFlow, closeOrder, finalizeTopicWithRating, returnOrderToCall } from "./orders.js";
 import { runBackup } from "./backup.js";
 import { pool } from "./db.js";
 
@@ -13,19 +13,21 @@ interface SseClient {
 
 const sseClients = new Set<SseClient>();
 let clientSeq = 0;
+let listenerClient: pg.Client | null = null;
 
 export async function startPgListener() {
-  const client = new pg.Client({
+  listenerClient = new pg.Client({
     connectionString: config.databaseUrl,
-    ssl: config.databaseUrl.includes("supabase") || config.databaseUrl.includes("neon")
-      ? { rejectUnauthorized: false }
-      : undefined,
+    ssl:
+      config.databaseUrl.includes("supabase") || config.databaseUrl.includes("neon")
+        ? { rejectUnauthorized: false }
+        : undefined,
   });
 
-  await client.connect();
-  await client.query("LISTEN realtime_events");
+  await listenerClient.connect();
+  await listenerClient.query("LISTEN realtime_events");
 
-  client.on("notification", (msg) => {
+  listenerClient.on("notification", (msg) => {
     if (!msg.payload) return;
     let parsed: any;
     try {
@@ -40,11 +42,18 @@ export async function startPgListener() {
     }
   });
 
-  client.on("error", (err) => {
+  listenerClient.on("error", (err) => {
     console.error("[pg-listen] error:", err);
   });
 
   console.log("[sse] PostgreSQL LISTEN realtime_events активен");
+}
+
+export async function stopPgListener() {
+  if (listenerClient) {
+    await listenerClient.end().catch(() => {});
+    listenerClient = null;
+  }
 }
 
 function readJsonBody(req: http.IncomingMessage): Promise<any> {
@@ -74,7 +83,6 @@ export function startHttpServer(bot: Bot) {
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", `http://${req.headers.host}`);
 
-    // CORS для мини-приложения на Vercel
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
     res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Internal-Secret");
@@ -85,9 +93,9 @@ export function startHttpServer(bot: Bot) {
       return;
     }
 
-    if (url.pathname === "/health") {
+    if (url.pathname === "/health" || url.pathname === "/") {
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, service: "opora-bot" }));
+      res.end(JSON.stringify({ ok: true, service: "opora-bot", version: "2.0.0" }));
       return;
     }
 
@@ -96,7 +104,6 @@ export function startHttpServer(bot: Bot) {
       return;
     }
 
-    // Живой SSE поток (/api/stream)
     if (url.pathname === "/api/stream" && req.method === "GET") {
       res.writeHead(200, {
         "Content-Type": "text/event-stream; charset=utf-8",
@@ -130,7 +137,7 @@ export function startHttpServer(bot: Bot) {
 
       const ping = setInterval(() => {
         res.write(": ping\n\n");
-      }, 25_000);
+      }, 20_000);
 
       req.on("close", () => {
         clearInterval(ping);
@@ -139,7 +146,6 @@ export function startHttpServer(bot: Bot) {
       return;
     }
 
-    // Внутренний RPC от мини-приложения (создать заказ с темой, закрыть заказ, бэкап, итог оценки)
     if (url.pathname.startsWith("/internal/") && req.method === "POST") {
       if (req.headers["x-internal-secret"] !== config.internalApiSecret) {
         res.writeHead(401, { "Content-Type": "application/json" });
@@ -169,6 +175,13 @@ export function startHttpServer(bot: Bot) {
           return;
         }
 
+        if (url.pathname === "/internal/return-order") {
+          const result = await returnOrderToCall(bot, Number(body.orderId), Number(body.adminId));
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(result));
+          return;
+        }
+
         if (url.pathname === "/internal/backup") {
           const result = await runBackup(bot, "manual", body.ownerId ? Number(body.ownerId) : undefined);
           res.writeHead(200, { "Content-Type": "application/json" });
@@ -178,7 +191,7 @@ export function startHttpServer(bot: Bot) {
 
         if (url.pathname === "/internal/rated") {
           await bot.api
-            .sendMessage(Number(body.clientId), "Спасибо за оценку! Напишите короткий отзыв одним сообщением (или пропустите).")
+            .sendMessage(Number(body.clientId), "Спасибо за оценку! Напишите короткий отзыв одним сообщением — он поможет нам стать лучше.")
             .catch(() => {});
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ ok: true }));
@@ -208,4 +221,6 @@ export function startHttpServer(bot: Bot) {
   server.listen(config.port, "0.0.0.0", () => {
     console.log(`[http] Сервер бота и SSE запущен на 0.0.0.0:${config.port}`);
   });
+
+  return server;
 }

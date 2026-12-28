@@ -1,26 +1,27 @@
-import { Bot, InlineKeyboard } from "grammy";
+import crypto from "node:crypto";
+import { Bot, InlineKeyboard, GrammyError } from "grammy";
 import { config } from "./config.js";
-import { pool, ensureSettings, emitEvent, logAudit } from "./db.js";
+import { pool, ensureSettings, ensureOwnerAdminRow, isStaff, emitEvent, logAudit } from "./db.js";
 import { detectSelfHarm } from "./safety.js";
 import { recordMutualMessage } from "./streak.js";
 import {
   createOrderFlow,
   claimOrder,
   closeOrder,
+  returnOrderToCall,
   finalizeTopicWithRating,
 } from "./orders.js";
+import { runBackup } from "./backup.js";
 import { startScheduler } from "./scheduler.js";
-import { startHttpServer, startPgListener } from "./server.js";
+import { startHttpServer, startPgListener, stopPgListener } from "./server.js";
 
 const bot = new Bot(config.botToken);
 
-// Ожидание следующего сообщения для команд /greeting, /bye, /post
 const pendingCapture = new Map<
   number,
   { mode: "greeting" | "bye" | "post"; targetAdminId?: number }
 >();
 
-// Таймеры автоматического выхода из неподтверждённой группы (5 минут)
 const pendingGroupLeaves = new Map<number, NodeJS.Timeout>();
 
 async function upsertUser(from: { id: number; first_name?: string; username?: string }) {
@@ -36,7 +37,8 @@ async function upsertUser(from: { id: number; first_name?: string; username?: st
   );
 }
 
-async function buildStartKeyboard(userId: number) {
+// Чистая клиентская клавиатура БЕЗ инлайн-кнопки Mini App (Mini App подключено автоматически через Menu Button!)
+async function buildClientStartKeyboard(userId: number) {
   const { rows } = await pool.query<{ anonymous_mode: boolean }>(
     "SELECT anonymous_mode FROM users WHERE telegram_id = $1",
     [userId]
@@ -44,12 +46,76 @@ async function buildStartKeyboard(userId: number) {
   const anon = rows[0]?.anonymous_mode ?? true;
 
   return new InlineKeyboard()
-    .text("Позвать админа", "order:chat")
-    .text("Позвать таро", "order:tarot")
+    .text("💬 Позвать админа", "order:chat")
+    .text("🃏 Позвать таро", "order:tarot")
     .row()
-    .text(anon ? "🙈 Анонимно: ВКЛ" : "👁 Анонимно: ВЫКЛ", "toggle:anon")
+    .text(anon ? "🙈 Анонимно: ВКЛ" : "👁 Анонимно: ВЫКЛ", "toggle:anon");
+}
+
+function buildStaffPanelKeyboard(isOwner: boolean) {
+  const kb = new InlineKeyboard()
+    .text("💬 Мои чаты", "staff:chats")
+    .text("📊 Мой статус", "staff:status")
     .row()
-    .webApp("Открыть Точку опоры", config.webappUrl);
+    .text("🏖 Выходной сегодня", "staff:vac_today")
+    .text("💧 Моя Капля", "staff:pet")
+    .row()
+    .text("✍️ Изменить приветствие", "staff:greeting");
+
+  if (isOwner) {
+    kb.row()
+      .text("📈 Сводка дня", "owner:stats")
+      .text("💾 Бэкап сейчас", "owner:backup");
+  }
+  return kb;
+}
+
+// Настройка Menu Button (WebApp) и списка команд автоматически через код Telegram API
+async function configureBotUi() {
+  if (config.webappUrl.startsWith("https://")) {
+    await bot.api
+      .setChatMenuButton({
+        menu_button: {
+          type: "web_app",
+          text: "Точка опоры",
+          web_app: { url: config.webappUrl },
+        },
+      })
+      .then(() => console.log(`[bot] Menu Button (Mini App) автоматически привязана: ${config.webappUrl}`))
+      .catch((e) => console.error("[bot] Ошибка setChatMenuButton:", e));
+  } else {
+    console.warn("[bot] WEBAPP_URL не начинается с https:// — Menu Button не установлена.");
+  }
+
+  // Команды для обычных пользователей
+  await bot.api
+    .setMyCommands([
+      { command: "start", description: "Начать и позвать собеседника" },
+      { command: "close", description: "Попросить закрыть текущий диалог" },
+      { command: "help", description: "Помощь и список команд" },
+    ])
+    .catch(() => {});
+
+  // Расширенные команды для владельца в личке
+  await bot.api
+    .setMyCommands(
+      [
+        { command: "start", description: "Главное меню" },
+        { command: "panel", description: "Панель админа и владельца" },
+        { command: "chats", description: "Активные диалоги" },
+        { command: "status", description: "Моя загрузка и статус" },
+        { command: "stats", description: "Сводка заказов за сегодня" },
+        { command: "pet", description: "Забота о Капле и ссылка на 2 ч" },
+        { command: "greeting", description: "Задать приветствие (@tag или себе)" },
+        { command: "bye", description: "Задать шаблон прощания" },
+        { command: "cast", description: "Рассылка (all|streak|admins)" },
+        { command: "post", description: "Закрепить пост в канале проекта" },
+        { command: "backup", description: "Сделать бэкап в канал-склад" },
+        { command: "addadmin", description: "Добавить админа: ID Имя @tag chat|tarot" },
+      ],
+      { scope: { type: "chat", chat_id: config.ownerTelegramId } }
+    )
+    .catch(() => {});
 }
 
 // 1. /start
@@ -57,27 +123,290 @@ bot.command("start", async (ctx) => {
   if (ctx.chat.type !== "private" || !ctx.from) return;
   await upsertUser(ctx.from);
 
-  // Проверка статуса Telegram Premium владельца при его визите
   const settings = await ensureSettings();
-  if (ctx.from.id === Number(settings.owner_id)) {
+  const { isOwner, isAdmin } = await isStaff(ctx.from.id);
+
+  if (isOwner) {
     const hasPrem = Boolean((ctx.from as any).is_premium);
     await pool.query("UPDATE app_settings SET owner_has_premium = $1 WHERE id = 1", [hasPrem]);
+    await ensureOwnerAdminRow(ctx.from);
   }
 
-  const kb = await buildStartKeyboard(ctx.from.id);
+  const clientKb = await buildClientStartKeyboard(ctx.from.id);
   await ctx.reply(
-    "Добро пожаловать в **Точку опоры** 🧡\n\nЗдесь можно позвать живого собеседника или расклад таро. Ваша личность скрыта по умолчанию.",
-    { parse_mode: "Markdown", reply_markup: kb }
+    "Добро пожаловать в **Точку опоры** 🧡\n\nЗдесь можно позвать живого собеседника или расклад таро. Профили друг друга скрыты, а мини-приложение всегда доступно по кнопке **«Точка опоры»** слева от поля ввода.",
+    { parse_mode: "Markdown", reply_markup: clientKb }
   );
+
+  if (isOwner || isAdmin) {
+    await ctx.reply(
+      isOwner
+        ? "👑 **Панель владельца и смены** — вы можете управлять проектом и брать заказы:"
+        : "🧡 **Панель админа** — быстрые действия прямо в боте:",
+      { parse_mode: "Markdown", reply_markup: buildStaffPanelKeyboard(isOwner) }
+    );
+  }
 });
 
-// 2. Команда /close от клиента
-bot.command("close", async (ctx) => {
+// 2. /panel и /help
+bot.command("panel", async (ctx) => {
   if (ctx.chat.type !== "private" || !ctx.from) return;
+  const { isOwner, isAdmin } = await isStaff(ctx.from.id);
+  if (!isOwner && !isAdmin) {
+    await ctx.reply("Панель доступна только команде. Нажмите /start, чтобы позвать собеседника.");
+    return;
+  }
+  await ctx.reply("🧡 Быстрое управление прямо из бота:", {
+    reply_markup: buildStaffPanelKeyboard(isOwner),
+  });
+});
+
+bot.command("help", async (ctx) => {
+  if (ctx.chat.type !== "private" || !ctx.from) return;
+  const { isOwner, isAdmin } = await isStaff(ctx.from.id);
+
+  if (isOwner) {
+    await ctx.reply(
+      [
+        "👑 Команды владельца:",
+        "/panel — быстрые кнопки управления",
+        "/chats — активные чаты",
+        "/stats — сводка заказов сегодня",
+        "/greeting [@tag] — сохранить приветствие (себе или админу)",
+        "/bye — сохранить шаблон прощания ({admin_name})",
+        "/cast all|streak|admins Текст — рассылка (фото — ответом на фото)",
+        "/post — опубликовать и закрепить пост в канале проекта",
+        "/backup — сделать бэкап сейчас",
+        "/addadmin <ID> <Имя> <@tag> <chat|tarot> — добавить админа",
+        "/ban <id|номер_заказа> и /unban — в теме группы или здесь",
+      ].join("\n")
+    );
+  } else if (isAdmin) {
+    await ctx.reply(
+      [
+        "🧡 Команды админа:",
+        "/panel — быстрые кнопки",
+        "/chats — ваши активные диалоги",
+        "/status — загрузка, рейтинг, отпуск",
+        "/pet — забота о Капле и приглашение на 2 часа",
+        "/greeting — обновить своё приветствие",
+        "В теме группы: /close — закрыть заказ, /return — вернуть заказ в созыв",
+      ].join("\n")
+    );
+  } else {
+    await ctx.reply(
+      [
+        "🧡 Команды клиента:",
+        "/start — позвать собеседника или таро",
+        "/close — попросить закрыть текущий диалог",
+        "Мини-приложение открывается по кнопке «Точка опоры» слева от поля ввода.",
+      ].join("\n")
+    );
+  }
+});
+
+// Helper для показа активных чатов админа/владельца
+async function sendAdminChats(chatId: number, staffId: number) {
+  const { rows: orders } = await pool.query(
+    `SELECT o.id, o.status, o.is_anonymous, o.category, o.last_message_preview, u.first_name
+     FROM orders o
+     JOIN users u ON u.telegram_id = o.client_id
+     WHERE (o.main_admin_id = $1 OR o.temp_admin_id = $1)
+       AND o.status IN ('active', 'close_requested')
+     ORDER BY CASE WHEN o.status = 'close_requested' THEN 0 ELSE 1 END, o.updated_at DESC`,
+    [staffId]
+  );
+
+  if (orders.length === 0) {
+    await bot.api.sendMessage(chatId, "Сейчас у вас нет активных диалогов.");
+    return;
+  }
+
+  const kb = new InlineKeyboard();
+  const lines = [`💬 Ваши активные чаты (${orders.length}):`];
+  for (const o of orders) {
+    const label = o.is_anonymous ? `Аноним #${o.id}` : `${o.first_name ?? "Клиент"} #${o.id}`;
+    const cat = o.category === "tarot" ? "Таро" : "Общение";
+    lines.push(`• ${label} (${cat})${o.status === "close_requested" ? " — 🟠 просит закрыть" : ""}`);
+    if (o.last_message_preview) lines.push(`  «${o.last_message_preview}»`);
+    kb.text(`✅ Закрыть #${o.id}`, `admin_close:${o.id}`).text(`🔄 В созыв #${o.id}`, `return_order:${o.id}`).row();
+  }
+  await bot.api.sendMessage(chatId, lines.join("\n"), { reply_markup: kb });
+}
+
+async function sendStaffStatus(chatId: number, staffId: number) {
   const { rows } = await pool.query(
-    `SELECT * FROM orders
-     WHERE client_id = $1 AND status IN ('active', 'close_requested')
-     LIMIT 1`,
+    `SELECT a.*,
+       (SELECT COUNT(*)::int FROM orders o WHERE o.status IN ('active', 'close_requested') AND (o.main_admin_id = a.telegram_id OR o.temp_admin_id = a.telegram_id)) AS load,
+       (SELECT ROUND(AVG(r.stars)::numeric, 1) FROM order_ratings r WHERE r.admin_id = a.telegram_id AND r.admin_role = 'main') AS rating,
+       EXISTS (SELECT 1 FROM admin_vacations v WHERE v.admin_id = a.telegram_id AND v.vacation_date = CURRENT_DATE AND v.status = 'approved') AS on_vac
+     FROM admins a WHERE a.telegram_id = $1`,
+    [staffId]
+  );
+  const a = rows[0];
+  if (!a) {
+    await bot.api.sendMessage(chatId, "Ваш профиль админа ещё не создан — просто возьмите любой заказ или включите участие в мини-приложении.");
+    return;
+  }
+  await bot.api.sendMessage(
+    chatId,
+    [
+      `👤 ${a.display_name} (${a.tag})`,
+      `Категория: ${a.category === "tarot" ? "Таро" : "Общение"}`,
+      `Загрузка: ${a.load} из ${a.max_clients}`,
+      `Рейтинг: ⭐ ${a.rating ?? "5.0"}`,
+      `Статус: ${a.on_vac ? "🏖 В отпуске сегодня" : "🟢 На смене"}`,
+    ].join("\n")
+  );
+}
+
+async function sendOwnerStats(chatId: number) {
+  const { rows: today } = await pool.query(
+    `SELECT
+       COUNT(*) FILTER (WHERE category = 'chat')::int AS chat_cnt,
+       COUNT(*) FILTER (WHERE category = 'tarot')::int AS tarot_cnt
+     FROM orders WHERE created_at::date = CURRENT_DATE`
+  );
+  const { rows: active } = await pool.query(
+    `SELECT COUNT(*)::int AS cnt FROM orders WHERE status IN ('active', 'close_requested')`
+  );
+  const { rows: queued } = await pool.query(
+    `SELECT COUNT(*)::int AS cnt FROM orders WHERE status IN ('calling', 'queued')`
+  );
+  const { rows: rating } = await pool.query(
+    `SELECT COALESCE(ROUND(AVG(stars)::numeric, 1), 5.0) AS avg FROM order_ratings`
+  );
+
+  await bot.api.sendMessage(
+    chatId,
+    [
+      "📈 Сводка Точки опоры на сегодня:",
+      `• Общение: ${today[0].chat_cnt}`,
+      `• Таро: ${today[0].tarot_cnt}`,
+      `• Сейчас в работе: ${active[0].cnt}`,
+      `• Ждут в очереди / созыве: ${queued[0].cnt}`,
+      `• Средняя оценка: ⭐ ${rating[0].avg}`,
+    ].join("\n")
+  );
+}
+
+async function sendPetCard(chatId: number, staffId: number) {
+  await pool.query("INSERT INTO pets (owner_telegram_id) VALUES ($1) ON CONFLICT DO NOTHING", [staffId]);
+  const { rows } = await pool.query("SELECT * FROM pets WHERE owner_telegram_id = $1", [staffId]);
+  const p = rows[0];
+  const stageMap: Record<string, string> = { drop: "Капля", blot: "Клякса", stroke: "Мазок", smile: "Смайл" };
+  const kb = new InlineKeyboard()
+    .text("🎨 Краска", `pet_care:${p.id}:paint`)
+    .text("🌙 Спать", `pet_care:${p.id}:sleep`)
+    .text("⚽ Играть", `pet_care:${p.id}:play`)
+    .row()
+    .text("🔗 Пригласить клиента (2 ч)", `pet_invite:${p.id}`);
+
+  await bot.api.sendMessage(
+    chatId,
+    `💧 Питомец: **${stageMap[p.stage] ?? "Капля"}** (XP: ${p.xp})\n🎨 Краска: ${p.paint}% · 🌙 Сон: ${p.sleep}% · 😊 Настроение: ${p.mood}%`,
+    { parse_mode: "Markdown", reply_markup: kb }
+  );
+}
+
+// 3. Команда /chats, /status, /stats, /pet, /backup
+bot.command("chats", async (ctx) => {
+  if (ctx.chat.type !== "private" || !ctx.from) return;
+  const { isOwner, isAdmin } = await isStaff(ctx.from.id);
+  if (!isOwner && !isAdmin) return;
+  await sendAdminChats(ctx.chat.id, ctx.from.id);
+});
+
+bot.command("status", async (ctx) => {
+  if (ctx.chat.type !== "private" || !ctx.from) return;
+  const { isOwner, isAdmin } = await isStaff(ctx.from.id);
+  if (!isOwner && !isAdmin) return;
+  await sendStaffStatus(ctx.chat.id, ctx.from.id);
+});
+
+bot.command("stats", async (ctx) => {
+  if (ctx.chat.type !== "private" || !ctx.from) return;
+  const { isOwner } = await isStaff(ctx.from.id);
+  if (!isOwner) return;
+  await sendOwnerStats(ctx.chat.id);
+});
+
+bot.command("pet", async (ctx) => {
+  if (ctx.chat.type !== "private" || !ctx.from) return;
+  const { isOwner, isAdmin } = await isStaff(ctx.from.id);
+  if (!isOwner && !isAdmin) return;
+  await sendPetCard(ctx.chat.id, ctx.from.id);
+});
+
+bot.command("backup", async (ctx) => {
+  if (ctx.chat.type !== "private" || !ctx.from) return;
+  const { isOwner } = await isStaff(ctx.from.id);
+  if (!isOwner) {
+    await ctx.reply("Команда доступна только владельцу.");
+    return;
+  }
+  await ctx.reply("Создаю бэкап базы данных и отправляю в канал-склад...");
+  try {
+    const res = await runBackup(bot, "manual", ctx.from.id);
+    await ctx.reply(`✅ Бэкап готов! Размер: ${(res.sizeBytes / 1024).toFixed(1)} КБ.`);
+  } catch (e: any) {
+    await ctx.reply(`Ошибка бэкапа: ${e?.message ?? "неизвестная ошибка"}`);
+  }
+});
+
+bot.command("addadmin", async (ctx) => {
+  if (ctx.chat.type !== "private" || !ctx.from) return;
+  const { isOwner } = await isStaff(ctx.from.id);
+  if (!isOwner) return;
+
+  const parts = (ctx.match ?? "").trim().split(/\s+/);
+  if (parts.length < 4) {
+    await ctx.reply("Формат: /addadmin <TelegramID> <Имя> <@tag> <chat|tarot>\nПример: /addadmin 123456789 Рина @opora_rina chat");
+    return;
+  }
+  const [idStr, displayName, rawTag, rawCat] = parts;
+  const telegramId = Number(idStr);
+  const tag = rawTag.startsWith("@") ? rawTag : `@${rawTag}`;
+  const category = rawCat === "tarot" ? "tarot" : "chat";
+  if (!telegramId) {
+    await ctx.reply("Некорректный Telegram ID.");
+    return;
+  }
+  const settings = await ensureSettings();
+  await pool.query(
+    `INSERT INTO admins (telegram_id, display_name, tag, category, max_clients, is_active)
+     VALUES ($1, $2, $3, $4, $5, TRUE)
+     ON CONFLICT (telegram_id) DO UPDATE
+     SET display_name = EXCLUDED.display_name, tag = EXCLUDED.tag, category = EXCLUDED.category, is_active = TRUE, fired_at = NULL`,
+    [telegramId, displayName, tag, category, settings.default_max_clients]
+  );
+  await pool.query("INSERT INTO pets (owner_telegram_id) VALUES ($1) ON CONFLICT DO NOTHING", [telegramId]);
+  await emitEvent("admin.updated", "all", { adminId: telegramId });
+  await ctx.reply(`✅ Админ ${displayName} (${tag}, ${category === "tarot" ? "Таро" : "Общение"}) добавлен!`);
+});
+
+// 4. Команда /close (в личке от клиента -> запрос админу; в теме группы от админа/владельца -> мгновенное закрытие!)
+bot.command("close", async (ctx) => {
+  if (!ctx.from) return;
+
+  if ((ctx.chat.type === "supergroup" || ctx.chat.type === "group") && ctx.message?.message_thread_id) {
+    const { isOwner, isAdmin } = await isStaff(ctx.from.id);
+    if (!isOwner && !isAdmin) return;
+    const { rows } = await pool.query(
+      `SELECT id FROM orders WHERE group_chat_id = $1 AND topic_id = $2 AND status IN ('active', 'close_requested') ORDER BY id DESC LIMIT 1`,
+      [ctx.chat.id, ctx.message.message_thread_id]
+    );
+    if (!rows[0]) {
+      await ctx.reply("В этой теме нет активного заказа.");
+      return;
+    }
+    await closeOrder(bot, Number(rows[0].id), ctx.from.id);
+    return;
+  }
+
+  if (ctx.chat.type !== "private") return;
+  const { rows } = await pool.query(
+    `SELECT * FROM orders WHERE client_id = $1 AND status IN ('active', 'close_requested') LIMIT 1`,
     [ctx.from.id]
   );
   const order = rows[0];
@@ -86,70 +415,47 @@ bot.command("close", async (ctx) => {
     return;
   }
 
-  await pool.query(
-    `UPDATE orders SET status = 'close_requested', close_requested_at = NOW() WHERE id = $1`,
-    [order.id]
-  );
+  await pool.query(`UPDATE orders SET status = 'close_requested', close_requested_at = NOW() WHERE id = $1`, [order.id]);
 
   const adminId = Number(order.temp_admin_id ?? order.main_admin_id);
   const kb = new InlineKeyboard()
-    .text("Закрыть", `admin_close:${order.id}`)
+    .text("✅ Закрыть", `admin_close:${order.id}`)
     .text("Оставить", `admin_keep:${order.id}`);
 
   if (adminId) {
     await bot.api
-      .sendMessage(adminId, `Клиент по заказу #${order.id} просит закрыть диалог.`, {
-        reply_markup: kb,
-      })
+      .sendMessage(adminId, `Клиент по заказу #${order.id} просит закрыть диалог.`, { reply_markup: kb })
       .catch(() => {});
   }
 
-  await ctx.reply("Запрос на завершение отправлен вашему админу. Как только он подтвердит, диалог закроется.");
+  await ctx.reply("Запрос на завершение отправлен вашему собеседнику. Как только он подтвердит, диалог закроется.");
   await emitEvent("order.close_requested", "admin", { orderId: order.id }, adminId);
 });
 
-// 3. Команда /chats для админа в личке бота
-bot.command("chats", async (ctx) => {
+bot.command("return", async (ctx) => {
+  if (!ctx.from || !ctx.message?.message_thread_id) return;
+  const { isOwner, isAdmin } = await isStaff(ctx.from.id);
+  if (!isOwner && !isAdmin) return;
+  const { rows } = await pool.query(
+    `SELECT id FROM orders WHERE group_chat_id = $1 AND topic_id = $2 AND status IN ('active', 'close_requested') ORDER BY id DESC LIMIT 1`,
+    [ctx.chat.id, ctx.message.message_thread_id]
+  );
+  if (!rows[0]) return;
+  await returnOrderToCall(bot, Number(rows[0].id), ctx.from.id);
+});
+
+// 5. Команды постов и рассылки: /greeting, /bye, /cast, /post
+bot.command("greeting", async (ctx) => {
   if (ctx.chat.type !== "private" || !ctx.from) return;
-  const { rows: isAdm } = await pool.query(
-    "SELECT 1 FROM admins WHERE telegram_id = $1 AND is_active = TRUE",
-    [ctx.from.id]
-  );
-  if (!isAdm[0]) return;
-
-  const { rows: orders } = await pool.query(
-    `SELECT o.id, o.status, o.is_anonymous, u.first_name
-     FROM orders o
-     JOIN users u ON u.telegram_id = o.client_id
-     WHERE (o.main_admin_id = $1 OR o.temp_admin_id = $1)
-       AND o.status IN ('active', 'close_requested')
-     ORDER BY CASE WHEN o.status = 'close_requested' THEN 0 ELSE 1 END, o.updated_at DESC`,
-    [ctx.from.id]
-  );
-
-  if (orders.length === 0) {
-    await ctx.reply("Сейчас у вас нет активных чатов.");
+  const { isOwner, isAdmin } = await isStaff(ctx.from.id);
+  if (!isOwner && !isAdmin) {
+    await ctx.reply("Команда доступна только команде.");
     return;
   }
 
-  const kb = new InlineKeyboard();
-  const lines = ["Ваши активные чаты:"];
-  for (const o of orders) {
-    const label = o.is_anonymous ? `Аноним #${o.id}` : `${o.first_name ?? "Клиент"} #${o.id}`;
-    lines.push(`• ${label}${o.status === "close_requested" ? " — 🟠 просит закрыть" : ""}`);
-    kb.text(`Закрыть #${o.id}`, `admin_close:${o.id}`).row();
-  }
-  await ctx.reply(lines.join("\n"), { reply_markup: kb });
-});
-
-// 4. Команды владельца: /greeting, /bye, /cast, /post
-bot.command("greeting", async (ctx) => {
-  if (ctx.chat.type !== "private" || !ctx.from) return;
-  const settings = await ensureSettings();
-  const isOwner = ctx.from.id === Number(settings.owner_id);
   const arg = ctx.match?.trim();
+  let targetAdminId: number = ctx.from.id;
 
-  let targetAdminId: number | undefined;
   if (isOwner && arg) {
     const tag = arg.startsWith("@") ? arg : `@${arg}`;
     const { rows } = await pool.query("SELECT telegram_id FROM admins WHERE tag = $1", [tag]);
@@ -158,18 +464,8 @@ bot.command("greeting", async (ctx) => {
       return;
     }
     targetAdminId = Number(rows[0].telegram_id);
-  } else {
-    const { rows } = await pool.query("SELECT telegram_id FROM admins WHERE telegram_id = $1 AND is_active = TRUE", [ctx.from.id]);
-    if (!rows[0] && !isOwner) {
-      await ctx.reply("Команда доступна только владельцу или админу команды.");
-      return;
-    }
-    targetAdminId = rows[0] ? Number(rows[0].telegram_id) : undefined;
-  }
-
-  if (!targetAdminId) {
-    await ctx.reply("Укажите тег админа: /greeting @opora_rina");
-    return;
+  } else if (isOwner) {
+    await ensureOwnerAdminRow(ctx.from);
   }
 
   pendingCapture.set(ctx.from.id, { mode: "greeting", targetAdminId });
@@ -178,8 +474,8 @@ bot.command("greeting", async (ctx) => {
 
 bot.command("bye", async (ctx) => {
   if (ctx.chat.type !== "private" || !ctx.from) return;
-  const settings = await ensureSettings();
-  if (ctx.from.id !== Number(settings.owner_id)) {
+  const { isOwner } = await isStaff(ctx.from.id);
+  if (!isOwner) {
     await ctx.reply("Команда доступна только владельцу.");
     return;
   }
@@ -189,8 +485,8 @@ bot.command("bye", async (ctx) => {
 
 bot.command("post", async (ctx) => {
   if (ctx.chat.type !== "private" || !ctx.from) return;
-  const settings = await ensureSettings();
-  if (ctx.from.id !== Number(settings.owner_id)) {
+  const { isOwner } = await isStaff(ctx.from.id);
+  if (!isOwner) {
     await ctx.reply("Команда доступна только владельцу.");
     return;
   }
@@ -200,8 +496,8 @@ bot.command("post", async (ctx) => {
 
 bot.command("cast", async (ctx) => {
   if (ctx.chat.type !== "private" || !ctx.from) return;
-  const settings = await ensureSettings();
-  if (ctx.from.id !== Number(settings.owner_id)) {
+  const { isOwner } = await isStaff(ctx.from.id);
+  if (!isOwner) {
     await ctx.reply("Команда доступна только владельцу.");
     return;
   }
@@ -245,7 +541,6 @@ bot.command("cast", async (ctx) => {
     } catch {
       failed++;
     }
-    // Ограничение 20 сообщений/сек (50 мс)
     await new Promise((r) => setTimeout(r, 50));
   }
 
@@ -253,11 +548,11 @@ bot.command("cast", async (ctx) => {
   await ctx.reply(`Рассылка завершена.\nУспешно: ${sent}\nНе удалось: ${failed}`);
 });
 
-// 5. /ban и /unban от владельца в теме рабочей группы (работает по ID или номеру заказа для анонимов)
+// 6. /ban и /unban
 bot.command(["ban", "unban"], async (ctx) => {
   if (!ctx.from) return;
-  const settings = await ensureSettings();
-  if (ctx.from.id !== Number(settings.owner_id)) return;
+  const { isOwner } = await isStaff(ctx.from.id);
+  if (!isOwner) return;
 
   const isBan = ctx.message?.text?.startsWith("/ban");
   const arg = ctx.match?.trim();
@@ -286,10 +581,10 @@ bot.command(["ban", "unban"], async (ctx) => {
   );
 
   await logAudit(ctx.from.id, "owner", isBan ? "client.ban" : "client.unban", "user", targetClientId);
-  await ctx.reply(isBan ? "Клиент заблокирован." : "Клиент разблокирован.");
+  await ctx.reply(isBan ? "🚫 Клиент заблокирован." : "✅ Клиент разблокирован.");
 });
 
-// 6. Callback-кнопки
+// 7. Callback-кнопки (клиент, админ, владелец, питомец)
 bot.on("callback_query:data", async (ctx) => {
   const data = ctx.callbackQuery.data;
   const from = ctx.from;
@@ -297,7 +592,7 @@ bot.on("callback_query:data", async (ctx) => {
   if (data === "toggle:anon") {
     await upsertUser(from);
     await pool.query("UPDATE users SET anonymous_mode = NOT anonymous_mode WHERE telegram_id = $1", [from.id]);
-    const kb = await buildStartKeyboard(from.id);
+    const kb = await buildClientStartKeyboard(from.id);
     await ctx.editMessageReplyMarkup({ reply_markup: kb }).catch(() => {});
     await ctx.answerCallbackQuery("Режим анонимности обновлён");
     return;
@@ -317,16 +612,41 @@ bot.on("callback_query:data", async (ctx) => {
 
   if (data.startsWith("claim_order:")) {
     const orderId = Number(data.split(":")[1]);
-    const res = await claimOrder(bot, orderId, from.id);
+    const res = await claimOrder(bot, orderId, from.id, from);
     await ctx.answerCallbackQuery({ text: res.message, show_alert: !res.ok });
+    if (res.ok && ctx.callbackQuery.message) {
+      const oldText = ctx.callbackQuery.message.text ?? "";
+      if (oldText.startsWith("🔔")) {
+        await ctx.editMessageText(`${oldText}\n\n✅ Взял(а) ${res.adminTag ?? ""}`).catch(() => {});
+      }
+    }
+    return;
+  }
+
+  if (data.startsWith("return_order:")) {
+    const orderId = Number(data.split(":")[1]);
+    const { isOwner, isAdmin } = await isStaff(from.id);
+    if (!isOwner && !isAdmin) {
+      await ctx.answerCallbackQuery({ text: "Только для админов", show_alert: true });
+      return;
+    }
+    const res = await returnOrderToCall(bot, orderId, from.id);
+    await ctx.answerCallbackQuery(res.message);
     return;
   }
 
   if (data.startsWith("admin_close:")) {
     const orderId = Number(data.split(":")[1]);
+    const { isOwner, isAdmin } = await isStaff(from.id);
+    if (!isOwner && !isAdmin) {
+      await ctx.answerCallbackQuery({ text: "Только для админов", show_alert: true });
+      return;
+    }
     await closeOrder(bot, orderId, from.id);
     await ctx.answerCallbackQuery("Диалог закрыт");
-    await ctx.editMessageText(`Диалог #${orderId} закрыт.`).catch(() => {});
+    if (ctx.chat?.type === "private") {
+      await ctx.editMessageText(`✅ Диалог #${orderId} закрыт.`).catch(() => {});
+    }
     return;
   }
 
@@ -335,13 +655,119 @@ bot.on("callback_query:data", async (ctx) => {
     await pool.query(`UPDATE orders SET status = 'active' WHERE id = $1 AND status = 'close_requested'`, [orderId]);
     await ctx.answerCallbackQuery("Диалог оставлен открытым");
     await ctx.editMessageText(`Диалог #${orderId} продолжен.`).catch(() => {});
+    await emitEvent("order.updated", "all", { orderId, status: "active" });
+    return;
+  }
+
+  // Кнопки панели админа / владельца
+  if (data === "staff:chats") {
+    await ctx.answerCallbackQuery();
+    await sendAdminChats(from.id, from.id);
+    return;
+  }
+  if (data === "staff:status") {
+    await ctx.answerCallbackQuery();
+    await sendStaffStatus(from.id, from.id);
+    return;
+  }
+  if (data === "staff:pet") {
+    await ctx.answerCallbackQuery();
+    await sendPetCard(from.id, from.id);
+    return;
+  }
+  if (data === "staff:greeting") {
+    const { isOwner } = await isStaff(from.id);
+    if (isOwner) await ensureOwnerAdminRow(from);
+    pendingCapture.set(from.id, { mode: "greeting", targetAdminId: from.id });
+    await ctx.answerCallbackQuery();
+    await bot.api.sendMessage(from.id, "Отправьте следующим сообщением ваш новый пост приветствия (текст, премиум-эмодзи, фото или видео) — сохраню один в один.");
+    return;
+  }
+  if (data === "staff:vac_today") {
+    const { isOwner } = await isStaff(from.id);
+    if (isOwner) await ensureOwnerAdminRow(from);
+    await pool.query(
+      `INSERT INTO admin_vacations (admin_id, vacation_date, status, approved_by)
+       VALUES ($1, CURRENT_DATE, $2, $3)
+       ON CONFLICT (admin_id, vacation_date) DO UPDATE SET status = EXCLUDED.status`,
+      [from.id, isOwner ? "approved" : "pending", isOwner ? from.id : null]
+    );
+    await emitEvent("vacation.updated", "all", { adminId: from.id });
+    await ctx.answerCallbackQuery(isOwner ? "Выходной на сегодня включён" : "Заявка на выходной отправлена владельцу");
+    return;
+  }
+  if (data === "owner:stats") {
+    const { isOwner } = await isStaff(from.id);
+    if (!isOwner) return ctx.answerCallbackQuery({ text: "Только для владельца", show_alert: true });
+    await ctx.answerCallbackQuery();
+    await sendOwnerStats(from.id);
+    return;
+  }
+  if (data === "owner:backup") {
+    const { isOwner } = await isStaff(from.id);
+    if (!isOwner) return ctx.answerCallbackQuery({ text: "Только для владельца", show_alert: true });
+    await ctx.answerCallbackQuery("Запускаю бэкап...");
+    try {
+      const res = await runBackup(bot, "manual", from.id);
+      await bot.api.sendMessage(from.id, `✅ Бэкап отправлен в канал-склад (${(res.sizeBytes / 1024).toFixed(1)} КБ).`);
+    } catch (e: any) {
+      await bot.api.sendMessage(from.id, `Ошибка бэкапа: ${e?.message}`);
+    }
+    return;
+  }
+
+  // Уход за питомцем прямо из бота
+  if (data.startsWith("pet_care:")) {
+    const [, petIdStr, action] = data.split(":");
+    const petId = Number(petIdStr);
+    const { rows } = await pool.query("SELECT * FROM pets WHERE id = $1", [petId]);
+    if (!rows[0]) return ctx.answerCallbackQuery("Питомец не найден");
+    let { paint, sleep, mood, xp } = rows[0];
+    if (action === "paint") {
+      paint = Math.min(100, Number(paint) + 25);
+      xp = Number(xp) + 10;
+    } else if (action === "sleep") {
+      sleep = Math.min(100, Number(sleep) + 30);
+      xp = Number(xp) + 10;
+    } else if (action === "play") {
+      mood = Math.min(100, Number(mood) + 25);
+      sleep = Math.max(0, Number(sleep) - 5);
+      xp = Number(xp) + 15;
+    }
+    const stage = xp >= 300 ? "smile" : xp >= 150 ? "stroke" : xp >= 50 ? "blot" : "drop";
+    await pool.query(
+      `UPDATE pets SET paint = $2, sleep = $3, mood = $4, xp = $5, stage = $6, last_decay_at = NOW() WHERE id = $1`,
+      [petId, paint, sleep, mood, xp, stage]
+    );
+    await emitEvent("pet.updated", "all", { petId, stage, paint, sleep, mood });
+    await ctx.answerCallbackQuery("Капля довольна! 🧡");
+    const stageMap: Record<string, string> = { drop: "Капля", blot: "Клякса", stroke: "Мазок", smile: "Смайл" };
+    await ctx
+      .editMessageText(
+        `💧 Питомец: **${stageMap[stage]}** (XP: ${xp})\n🎨 Краска: ${paint}% · 🌙 Сон: ${sleep}% · 😊 Настроение: ${mood}%`,
+        { parse_mode: "Markdown", reply_markup: ctx.callbackQuery.message?.reply_markup }
+      )
+      .catch(() => {});
+    return;
+  }
+
+  if (data.startsWith("pet_invite:")) {
+    const petId = Number(data.split(":")[1]);
+    const token = crypto.randomBytes(6).toString("hex");
+    await pool.query(
+      `INSERT INTO pet_invites (pet_id, token, expires_at) VALUES ($1, $2, NOW() + INTERVAL '2 hours')`,
+      [petId, token]
+    );
+    const link = `https://t.me/${config.botUsername}?startapp=pet_${token}`;
+    await ctx.answerCallbackQuery("Ссылка создана!");
+    await bot.api.sendMessage(from.id, `🔗 Ссылка-приглашение к вашей Капле (действует 2 часа):\n${link}`);
     return;
   }
 
   await ctx.answerCallbackQuery();
 });
 
-// 7. Добавление бота в группу — если за 5 минут не пришёл секретный код, бот выходит сам
+// 8. Подключение рабочей группы (выход через 5 минут без кода)
 bot.on("my_chat_member", async (ctx) => {
   const chat = ctx.chat;
   if (chat.type !== "supergroup" && chat.type !== "group") return;
@@ -373,11 +799,10 @@ bot.on("my_chat_member", async (ctx) => {
   }
 });
 
-// 8. Сообщения (захват /greeting|/bye|/post, коды групп, отзывы и двусторонняя пересылка)
+// 9. Сообщения
 bot.on("message", async (ctx) => {
   if (!ctx.from) return;
 
-  // А) Личные сообщения бота
   if (ctx.chat.type === "private") {
     const capture = pendingCapture.get(ctx.from.id);
     if (capture) {
@@ -413,7 +838,7 @@ bot.on("message", async (ctx) => {
         const copied = await bot.api.copyMessage(projId, ctx.chat.id, ctx.message.message_id);
         await bot.api.pinChatMessage(projId, copied.message_id).catch(() => {});
         await logAudit(ctx.from.id, "owner", "channel.post", "channel", projId);
-        await ctx.reply("Объявление опубликовано и закреплено в канале проекта.");
+        await ctx.reply("✅ Объявление опубликовано и закреплено в канале проекта.");
         return;
       }
 
@@ -435,7 +860,8 @@ bot.on("message", async (ctx) => {
           [capture.targetAdminId, storedMsgId, text, entities ? JSON.stringify(entities) : null, mediaType, fileId]
         );
         await logAudit(ctx.from.id, "owner", "greeting.updated", "admin", capture.targetAdminId);
-        await ctx.reply("Пост приветствия сохранён один в один.");
+        await emitEvent("admin.updated", "all", { adminId: capture.targetAdminId });
+        await ctx.reply("✅ Пост приветствия сохранён один в один.");
         return;
       }
 
@@ -451,13 +877,13 @@ bot.on("message", async (ctx) => {
           [storedMsgId, text, entities ? JSON.stringify(entities) : null, mediaType, fileId]
         );
         await logAudit(ctx.from.id, "owner", "bye.updated", "settings", 1);
-        await ctx.reply("Пост прощания сохранён.");
+        await ctx.reply("✅ Пост прощания сохранён.");
         return;
       }
       return;
     }
 
-    // Проверяем, ждём ли текстовый отзыв после оценки
+    // Ожидание отзыва после оценки
     const { rows: reviewOrders } = await pool.query(
       `SELECT id FROM orders
        WHERE client_id = $1 AND status = 'closed' AND awaiting_review = TRUE
@@ -466,15 +892,12 @@ bot.on("message", async (ctx) => {
     );
     if (reviewOrders[0] && ctx.message.text && !ctx.message.text.startsWith("/")) {
       const orderId = Number(reviewOrders[0].id);
-      const { rows: hasRating } = await pool.query(
-        "SELECT id FROM order_ratings WHERE order_id = $1 LIMIT 1",
-        [orderId]
-      );
+      const { rows: hasRating } = await pool.query("SELECT id FROM order_ratings WHERE order_id = $1 LIMIT 1", [orderId]);
       if (hasRating[0]) {
-        await pool.query(
-          `UPDATE order_ratings SET review_text = $2 WHERE order_id = $1`,
-          [orderId, ctx.message.text.slice(0, 1000)]
-        );
+        await pool.query(`UPDATE order_ratings SET review_text = $2 WHERE order_id = $1`, [
+          orderId,
+          ctx.message.text.slice(0, 1000),
+        ]);
         await pool.query(`UPDATE orders SET awaiting_review = FALSE WHERE id = $1`, [orderId]);
         await ctx.reply("Спасибо за ваш отзыв! Он помогает нам становиться лучше 🧡");
         await finalizeTopicWithRating(bot, orderId);
@@ -483,7 +906,7 @@ bot.on("message", async (ctx) => {
       }
     }
 
-    // Активный диалог клиента -> пересылаем в тему группы (без раскрытия профиля)
+    // Пересылка сообщения клиента в тему группы
     const { rows: activeOrders } = await pool.query(
       `SELECT * FROM orders
        WHERE client_id = $1 AND status IN ('active', 'close_requested', 'calling', 'queued')
@@ -495,14 +918,11 @@ bot.on("message", async (ctx) => {
 
     const preview = (ctx.message.text ?? ctx.message.caption ?? "[Медиа]").slice(0, 120);
 
-    // Проверка на самоповреждение (п. 12 ТЗ)
     if (detectSelfHarm(ctx.message.text ?? ctx.message.caption)) {
       await ctx.reply(config.crisisHelpText);
       await pool.query(`UPDATE orders SET self_harm_flagged = TRUE WHERE id = $1`, [order.id]);
 
-      const { rows: allAdmins } = await pool.query(
-        "SELECT tag FROM admins WHERE is_active = TRUE"
-      );
+      const { rows: allAdmins } = await pool.query("SELECT tag FROM admins WHERE is_active = TRUE");
       const allTags = allAdmins.map((a) => a.tag).join(" ");
       await bot.api
         .sendMessage(
@@ -535,7 +955,6 @@ bot.on("message", async (ctx) => {
 
   // Б) Сообщения в рабочей супергруппе
   if (ctx.chat.type === "supergroup" || ctx.chat.type === "group") {
-    // 1. Проверка кода подключения группы (OPORA-XXXXXX)
     const msgText = ctx.message.text?.trim() ?? "";
     if (/^OPORA-[A-Z0-9]{6}$/i.test(msgText)) {
       const code = msgText.toUpperCase();
@@ -562,16 +981,13 @@ bot.on("message", async (ctx) => {
       return;
     }
 
-    // 2. Пересылка ответа админа из темы форума клиенту
     const topicId = ctx.message.message_thread_id;
     if (!topicId || ctx.from.is_bot) return;
     if (msgText.startsWith("/")) return;
 
-    const { rows: adm } = await pool.query(
-      "SELECT telegram_id FROM admins WHERE telegram_id = $1 AND is_active = TRUE",
-      [ctx.from.id]
-    );
-    if (!adm[0]) return;
+    // Разрешаем отвечать И админам, И владельцу!
+    const { isOwner, isAdmin } = await isStaff(ctx.from.id);
+    if (!isOwner && !isAdmin) return;
 
     const { rows: orders } = await pool.query(
       `SELECT * FROM orders
@@ -602,11 +1018,53 @@ bot.catch((err) => {
   console.error("[bot] Ошибка обработки апдейта:", err);
 });
 
+// Устойчивый запуск polling без падения при 409 Conflict во время рестарта контейнера
+async function startPollingWithRetry() {
+  let attempt = 0;
+  while (true) {
+    try {
+      await bot.api.deleteWebhook({ drop_pending_updates: false }).catch(() => {});
+      console.log(`[bot] Запуск в режиме long polling (попытка ${attempt + 1})...`);
+      await bot.start({
+        onStart: (me) => console.log(`[bot] Онлайн как @${me.username}`),
+      });
+      return;
+    } catch (err: any) {
+      const is409 =
+        (err instanceof GrammyError && err.error_code === 409) ||
+        String(err?.message ?? "").includes("409");
+      if (is409 && attempt < 15) {
+        attempt++;
+        const delayMs = Math.min(10_000, 2500 * attempt);
+        console.warn(`[bot] Конфликт 409 (старый экземпляр ещё выключается). Повтор через ${delayMs / 1000} с...`);
+        await new Promise((r) => setTimeout(r, delayMs));
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
 async function bootstrap() {
   await ensureSettings();
+  await ensureOwnerAdminRow();
+  await configureBotUi();
   await startPgListener();
-  startHttpServer(bot);
-  startScheduler(bot);
+  const httpServer = startHttpServer(bot);
+  const stopScheduler = startScheduler(bot);
+
+  const shutdown = async (signal: string) => {
+    console.log(`[bot] Получен сигнал ${signal}, аккуратно завершаем работу...`);
+    stopScheduler();
+    await bot.stop().catch(() => {});
+    httpServer.close();
+    await stopPgListener();
+    await pool.end().catch(() => {});
+    process.exit(0);
+  };
+
+  process.once("SIGTERM", () => shutdown("SIGTERM"));
+  process.once("SIGINT", () => shutdown("SIGINT"));
 
   if (config.botMode === "webhook" && config.webhookUrl) {
     await bot.api.setWebhook(config.webhookUrl, {
@@ -614,9 +1072,7 @@ async function bootstrap() {
     });
     console.log(`[bot] Webhook установлен: ${config.webhookUrl}`);
   } else {
-    await bot.api.deleteWebhook().catch(() => {});
-    console.log("[bot] Запуск в режиме long polling...");
-    await bot.start();
+    await startPollingWithRetry();
   }
 }
 

@@ -5,28 +5,30 @@ import { sendCallPing, getFreeAdmins, ensureTempPin, sendAdminGreeting } from ".
 import { runBackup } from "./backup.js";
 
 export function startScheduler(bot: Bot) {
-  // 1. Повторные созывы каждые 2 минуты (если заказ в статусе calling)
-  cron.schedule("*/2 * * * *", async () => {
+  // 1. Проверка повторных созывов каждые 15 секунд с учётом настраиваемого call_interval_sec
+  const callTimer = setInterval(async () => {
     try {
+      const settings = await ensureSettings();
+      const intervalSec = Math.max(15, Number(settings.call_interval_sec || 60));
       const { rows } = await pool.query(
         `SELECT id FROM orders
          WHERE status = 'calling'
-           AND (last_call_at IS NULL OR last_call_at < NOW() - INTERVAL '2 minutes')`
+           AND (last_call_at IS NULL OR last_call_at <= NOW() - ($1 || ' seconds')::interval)`,
+        [intervalSec]
       );
       for (const row of rows) {
         await sendCallPing(bot, Number(row.id));
       }
     } catch (e) {
-      console.error("[cron:calls] error:", e);
+      console.error("[scheduler:calls] error:", e);
     }
-  });
+  }, 15_000);
 
   // 2. Проверка quiet_hours и «подождать сутки» каждые 15 минут (п. 4 ТЗ)
-  cron.schedule("*/15 * * * *", async () => {
+  const quietTask = cron.schedule("*/15 * * * *", async () => {
     try {
       const settings = await ensureSettings();
 
-      // 2a. Админ молчит дольше quiet_hours после последнего сообщения клиента
       const { rows: silentOrders } = await pool.query(
         `
         SELECT o.*, a.display_name AS main_admin_name
@@ -45,7 +47,6 @@ export function startScheduler(bot: Bot) {
 
       for (const order of silentOrders) {
         if (settings.fallback_mode === "call") {
-          // Бот молча подбирает временного или запускает созыв
           const free = await getFreeAdmins(order.category, [Number(order.main_admin_id)]);
           if (free[0]) {
             const temp = free[0];
@@ -83,7 +84,6 @@ export function startScheduler(bot: Bot) {
             await sendCallPing(bot, Number(order.id));
           }
         } else {
-          // fallback_mode === 'offer': показываем карточку в мини-приложении
           await pool.query(`UPDATE orders SET quiet_notified_at = NOW() WHERE id = $1`, [order.id]);
           const hoursSilent = Math.max(
             settings.quiet_hours,
@@ -104,7 +104,6 @@ export function startScheduler(bot: Bot) {
         }
       }
 
-      // 2b. Напоминание через сутки после выбора «Подождать» (больше не давить)
       const { rows: waited } = await pool.query(
         `
         SELECT o.id, o.client_id, a.display_name AS main_admin_name
@@ -132,8 +131,8 @@ export function startScheduler(bot: Bot) {
     }
   });
 
-  // 3. Проверка просроченных кодов подключения групп — выход бота, если код не прислали за 5 минут
-  cron.schedule("* * * * *", async () => {
+  // 3. Очистка просроченных 5-минутных кодов групп
+  const groupsTask = cron.schedule("* * * * *", async () => {
     try {
       await pool.query(
         `UPDATE work_groups SET status = 'disconnected'
@@ -145,7 +144,7 @@ export function startScheduler(bot: Bot) {
   });
 
   // 4. Ежедневный бэкап в 03:00
-  cron.schedule("0 3 * * *", async () => {
+  const dailyBackup = cron.schedule("0 3 * * *", async () => {
     try {
       await runBackup(bot, "daily");
     } catch (e) {
@@ -153,12 +152,20 @@ export function startScheduler(bot: Bot) {
     }
   });
 
-  // 5. Еженедельный полный бэкап в воскресенье в 04:00
-  cron.schedule("0 4 * * 0", async () => {
+  // 5. Еженедельный бэкап в воскресенье в 04:00
+  const weeklyBackup = cron.schedule("0 4 * * 0", async () => {
     try {
       await runBackup(bot, "weekly");
     } catch (e) {
       console.error("[cron:backup:weekly] error:", e);
     }
   });
+
+  return () => {
+    clearInterval(callTimer);
+    quietTask.stop();
+    groupsTask.stop();
+    dailyBackup.stop();
+    weeklyBackup.stop();
+  };
 }

@@ -1,6 +1,6 @@
 import { Bot, InlineKeyboard } from "grammy";
 import { config } from "./config.js";
-import { pool, ensureSettings, emitEvent, logAudit } from "./db.js";
+import { pool, ensureSettings, ensureOwnerAdminRow, emitEvent, logAudit } from "./db.js";
 import { getClientBestStreak } from "./streak.js";
 
 export function buildOperatorMessage(text: string) {
@@ -32,7 +32,6 @@ export async function sendAdminGreeting(bot: Bot, clientId: number, adminId: num
 
   const settings = await ensureSettings();
 
-  // Если приветствие сохранено в канале-складе — пересылаем copyMessage один в один (текст, премиум-эмодзи, фото/видео)
   if (admin.greeting_message_id && settings.storage_channel_id) {
     try {
       await bot.api.copyMessage(clientId, Number(settings.storage_channel_id), Number(admin.greeting_message_id));
@@ -42,7 +41,6 @@ export async function sendAdminGreeting(bot: Bot, clientId: number, adminId: num
     }
   }
 
-  // Fallback из сохранённых полей
   if (admin.greeting_file_id && admin.greeting_media_type === "photo") {
     await bot.api.sendPhoto(clientId, admin.greeting_file_id, {
       caption: admin.greeting_text ?? `Привет, я ${admin.display_name}.`,
@@ -75,23 +73,16 @@ export async function sendFarewellAndRateButton(bot: Bot, orderId: number, clien
     "Спасибо за разговор! С вами был(а) {admin_name}. Оцените общение по кнопке ниже.";
   const text = rawText.replaceAll("{admin_name}", adminName);
 
-  const kb = new InlineKeyboard().webApp(
-    "Поставить оценку",
-    `${config.webappUrl}/?tab=rate&orderId=${orderId}`
-  );
+  const kb = config.webappUrl.startsWith("https://")
+    ? new InlineKeyboard().webApp("⭐ Поставить оценку", `${config.webappUrl}/?tab=rate&orderId=${orderId}`)
+    : undefined;
 
   if (settings.bye_template_file_id && settings.bye_template_media_type === "photo") {
-    await bot.api.sendPhoto(clientId, settings.bye_template_file_id, {
-      caption: text,
-      reply_markup: kb,
-    });
+    await bot.api.sendPhoto(clientId, settings.bye_template_file_id, { caption: text, reply_markup: kb });
     return;
   }
   if (settings.bye_template_file_id && settings.bye_template_media_type === "video") {
-    await bot.api.sendVideo(clientId, settings.bye_template_file_id, {
-      caption: text,
-      reply_markup: kb,
-    });
+    await bot.api.sendVideo(clientId, settings.bye_template_file_id, { caption: text, reply_markup: kb });
     return;
   }
 
@@ -162,6 +153,12 @@ export async function isAdminBusy(adminId: number): Promise<boolean> {
   return Boolean(rows[0].on_vacation) || Number(rows[0].current_load) >= Number(rows[0].max_clients);
 }
 
+export function buildActiveTopicKeyboard(orderId: number) {
+  return new InlineKeyboard()
+    .text("✅ Закрыть заказ", `admin_close:${orderId}`)
+    .text("🔄 Вернуть в созыв", `return_order:${orderId}`);
+}
+
 export async function createOrderFlow(
   bot: Bot,
   params: {
@@ -179,12 +176,16 @@ export async function createOrderFlow(
   if (!user) throw new Error("Пользователь не найден");
   if (user.is_banned) throw new Error("Вы заблокированы и не можете создавать заказы.");
 
-  // Проверяем нет ли уже активного заказа
   const { rows: existing } = await pool.query(
     `SELECT * FROM orders WHERE client_id = $1 AND status IN ('queued', 'calling', 'active', 'close_requested') LIMIT 1`,
     [clientId]
   );
   if (existing[0]) {
+    if (notifyClient) {
+      await bot.api
+        .sendMessage(clientId, "У вас уже есть активный диалог — просто пишите сюда, сообщения сразу уходят собеседнику.")
+        .catch(() => {});
+    }
     return existing[0];
   }
 
@@ -194,7 +195,6 @@ export async function createOrderFlow(
   const isGolden = bestStreak >= 30;
   const isAnonymous = Boolean(user.anonymous_mode);
 
-  // Проверяем основного админа клиента
   const { rows: mainRows } = await pool.query(
     `SELECT ca.admin_id, a.display_name, a.tag, a.category
      FROM client_admins ca
@@ -207,10 +207,9 @@ export async function createOrderFlow(
 
   const groupChatId = await pickWorkGroup(category);
   if (!groupChatId) {
-    throw new Error("Нет подключённой рабочей группы админов. Обратитесь к владельцу.");
+    throw new Error("Нет подключённой рабочей группы админов. Владельцу нужно подключить группу во вкладке «Группы».");
   }
 
-  // Сценарий прямого обращения к своему админу (работает сверх лимита admin.max_clients)
   let assignedMainId: number | null = null;
   let assignedTempId: number | null = null;
   let initialStatus: "calling" | "active" = "calling";
@@ -227,14 +226,12 @@ export async function createOrderFlow(
       topicTitle = isGolden ? `⭐ ${targetRows[0].tag}` : targetRows[0].tag;
     }
   } else if (pinnedMain && pinnedMain.category === category && !requestedAdminId) {
-    // Есть закреплённый основной админ той же категории
     const busy = await isAdminBusy(Number(pinnedMain.admin_id));
     if (!busy) {
       assignedMainId = Number(pinnedMain.admin_id);
       initialStatus = "active";
       topicTitle = isGolden ? `⭐ ${pinnedMain.tag}` : pinnedMain.tag;
     } else {
-      // Основной занят — подбираем временного, основной остаётся закреплённым
       assignedMainId = Number(pinnedMain.admin_id);
       const freeTemps = await getFreeAdmins(category, [assignedMainId]);
       if (freeTemps[0]) {
@@ -254,7 +251,6 @@ export async function createOrderFlow(
     }
   }
 
-  // Создаём запись заказа
   const { rows: inserted } = await pool.query(
     `
     INSERT INTO orders (
@@ -283,7 +279,6 @@ export async function createOrderFlow(
   );
   const order = inserted[0];
 
-  // Создаём тему в суперфоруме
   const topic = await bot.api.createForumTopic(groupChatId, `#${order.id} ${topicTitle}`.slice(0, 120));
   const topicId = topic.message_thread_id;
 
@@ -302,8 +297,8 @@ export async function createOrderFlow(
 
   const cardKb =
     initialStatus === "active"
-      ? undefined
-      : new InlineKeyboard().text("Взять заказ", `claim_order:${order.id}`);
+      ? buildActiveTopicKeyboard(Number(order.id))
+      : new InlineKeyboard().text("✋ Взять заказ", `claim_order:${order.id}`);
 
   const cardMsg = await bot.api.sendMessage(groupChatId, cardText, {
     message_thread_id: topicId,
@@ -326,17 +321,18 @@ export async function createOrderFlow(
     const activeAdminId = assignedTempId ?? assignedMainId!;
     if (assignedTempId && pinnedMain) {
       const { rows: tempRow } = await pool.query("SELECT display_name FROM admins WHERE telegram_id = $1", [assignedTempId]);
-      await bot.api.sendMessage(
-        clientId,
-        `${pinnedMain.display_name} сейчас занят(а), с вами на подмене ${tempRow[0]?.display_name ?? "временный админ"}. ${pinnedMain.display_name} остаётся вашим основным админом.`
-      ).catch(() => {});
+      await bot.api
+        .sendMessage(
+          clientId,
+          `${pinnedMain.display_name} сейчас занят(а), с вами на подмене ${tempRow[0]?.display_name ?? "временный админ"}. ${pinnedMain.display_name} остаётся вашим основным админом.`
+        )
+        .catch(() => {});
     }
     await sendAdminGreeting(bot, clientId, activeAdminId);
     await bot.api.sendMessage(groupChatId, "Заказ закреплён автоматически, можно общаться.", {
       message_thread_id: topicId,
     });
   } else {
-    // Запускаем первый созыв в General
     await sendCallPing(bot, order.id);
   }
 
@@ -345,7 +341,6 @@ export async function createOrderFlow(
 }
 
 export async function ensureTempPin(clientId: number, tempAdminId: number) {
-  // Проверяем лимит до 2 временных админов
   const { rows: activeTemps } = await pool.query(
     `SELECT id, admin_id FROM client_admins
      WHERE client_id = $1 AND role = 'temp' AND active = TRUE
@@ -356,7 +351,6 @@ export async function ensureTempPin(clientId: number, tempAdminId: number) {
   if (activeTemps.some((t) => Number(t.admin_id) === tempAdminId)) return;
 
   if (activeTemps.length >= 2) {
-    // Деактивируем самого старого временного
     await pool.query(
       `UPDATE client_admins SET active = FALSE, deactivated_at = NOW() WHERE id = $1`,
       [activeTemps[0].id]
@@ -403,12 +397,17 @@ export async function sendCallPing(bot: Bot, orderId: number) {
     tags = free.map((a) => a.tag);
   }
 
+  const intervalLabel =
+    settings.call_interval_sec >= 60
+      ? `${Math.round(settings.call_interval_sec / 60)} мин`
+      : `${settings.call_interval_sec} сек`;
+
   const pingText =
     tags.length > 0
-      ? `🔔 Созыв ${nextCall}/${settings.call_count} по заказу #${order.id} (${order.category === "tarot" ? "Таро" : "Общение"})\n${tags.join(" ")}`
-      : `🔔 Созыв ${nextCall}/${settings.call_count} по заказу #${order.id} (${order.category === "tarot" ? "Таро" : "Общение"}) — свободных админов нет, проверьте очередь.`;
+      ? `🔔 Созыв ${nextCall}/${settings.call_count} (интервал ${intervalLabel}) · Заказ #${order.id} (${order.category === "tarot" ? "Таро" : "Общение"})\n${tags.join(" ")}`
+      : `🔔 Созыв ${nextCall}/${settings.call_count} · Заказ #${order.id} (${order.category === "tarot" ? "Таро" : "Общение"}) — свободных админов нет, но владелец или любой свободный может взять.`;
 
-  const kb = new InlineKeyboard().text("Взять заказ", `claim_order:${order.id}`);
+  const kb = new InlineKeyboard().text("✋ Взять заказ", `claim_order:${order.id}`);
 
   await bot.api.sendMessage(Number(order.group_chat_id), pingText, { reply_markup: kb }).catch((e) => {
     console.error("[callPing] error:", e);
@@ -420,10 +419,24 @@ export async function sendCallPing(bot: Bot, orderId: number) {
   );
 }
 
-export async function claimOrder(bot: Bot, orderId: number, adminId: number): Promise<{ ok: boolean; message: string }> {
+export async function claimOrder(
+  bot: Bot,
+  orderId: number,
+  actorId: number,
+  actorFrom?: { first_name?: string; username?: string }
+): Promise<{ ok: boolean; message: string; adminTag?: string }> {
+  const settings = await ensureSettings();
+  const isOwner = Number(settings.owner_id) === actorId;
+
+  // Владелец всегда может брать заказы — при необходимости автоматически создаём его профиль в admins
+  if (isOwner) {
+    await ensureOwnerAdminRow(actorFrom);
+    await pool.query("UPDATE admins SET is_active = TRUE WHERE telegram_id = $1", [actorId]);
+  }
+
   const { rows: adminRows } = await pool.query(
     "SELECT * FROM admins WHERE telegram_id = $1 AND is_active = TRUE",
-    [adminId]
+    [actorId]
   );
   const admin = adminRows[0];
   if (!admin) return { ok: false, message: "Кнопка только для админов" };
@@ -433,27 +446,24 @@ export async function claimOrder(bot: Bot, orderId: number, adminId: number): Pr
   let isFallbackTake = false;
   try {
     await client.query("BEGIN");
-    const { rows } = await client.query(
-      "SELECT * FROM orders WHERE id = $1 FOR UPDATE",
-      [orderId]
-    );
+    const { rows } = await client.query("SELECT * FROM orders WHERE id = $1 FOR UPDATE", [orderId]);
     order = rows[0];
     if (!order || !["calling", "queued"].includes(order.status)) {
       await client.query("ROLLBACK");
       return { ok: false, message: "Заказ уже взят или закрыт." };
     }
 
-    isFallbackTake = Boolean(order.main_admin_id) && Number(order.main_admin_id) !== adminId;
+    isFallbackTake = Boolean(order.main_admin_id) && Number(order.main_admin_id) !== actorId;
 
     if (isFallbackTake) {
       await client.query(
         `UPDATE orders SET temp_admin_id = $2, status = 'active', claimed_at = NOW() WHERE id = $1`,
-        [orderId, adminId]
+        [orderId, actorId]
       );
     } else {
       await client.query(
         `UPDATE orders SET main_admin_id = $2, status = 'active', claimed_at = NOW() WHERE id = $1`,
-        [orderId, adminId]
+        [orderId, actorId]
       );
     }
     await client.query("COMMIT");
@@ -465,7 +475,7 @@ export async function claimOrder(bot: Bot, orderId: number, adminId: number): Pr
   }
 
   if (isFallbackTake) {
-    await ensureTempPin(Number(order.client_id), adminId);
+    await ensureTempPin(Number(order.client_id), actorId);
     const { rows: mainAdm } = await pool.query("SELECT display_name FROM admins WHERE telegram_id = $1", [order.main_admin_id]);
     await bot.api
       .sendMessage(
@@ -474,29 +484,60 @@ export async function claimOrder(bot: Bot, orderId: number, adminId: number): Pr
       )
       .catch(() => {});
   } else {
-    // Закрепляем админа как основного после первого заказа (если ещё нет основного)
     await pool.query(
       `INSERT INTO client_admins (client_id, admin_id, role, active)
        VALUES ($1, $2, 'main', TRUE)
        ON CONFLICT DO NOTHING`,
-      [order.client_id, adminId]
+      [order.client_id, actorId]
     );
   }
 
-  // Переименовываем тему в тег админа
   if (order.group_chat_id && order.topic_id) {
     const newName = order.is_golden_topic ? `⭐ ${admin.tag}` : admin.tag;
     await bot.api.editForumTopic(Number(order.group_chat_id), Number(order.topic_id), { name: newName }).catch(() => {});
-    await bot.api.sendMessage(Number(order.group_chat_id), "Заказ взят, общайтесь", {
+    if (order.card_message_id) {
+      await bot.api
+        .editMessageReplyMarkup(Number(order.group_chat_id), Number(order.card_message_id), {
+          reply_markup: buildActiveTopicKeyboard(orderId),
+        })
+        .catch(() => {});
+    }
+    await bot.api.sendMessage(Number(order.group_chat_id), `✅ Заказ взят (${admin.tag}), общайтесь.`, {
       message_thread_id: Number(order.topic_id),
     });
   }
 
-  await sendAdminGreeting(bot, Number(order.client_id), adminId);
-  await logAudit(adminId, "admin", "order.claim", "order", orderId);
-  await emitEvent("order.updated", "all", { orderId, status: "active", adminId });
+  await sendAdminGreeting(bot, Number(order.client_id), actorId);
+  await logAudit(actorId, isOwner ? "owner" : "admin", "order.claim", "order", orderId);
+  await emitEvent("order.updated", "all", { orderId, status: "active", adminId: actorId });
 
-  return { ok: true, message: "Заказ взят!" };
+  return { ok: true, message: "Заказ взят!", adminTag: admin.tag };
+}
+
+export async function returnOrderToCall(bot: Bot, orderId: number, actorId: number): Promise<{ ok: boolean; message: string }> {
+  const { rows } = await pool.query("SELECT * FROM orders WHERE id = $1", [orderId]);
+  const order = rows[0];
+  if (!order || !["active", "close_requested"].includes(order.status)) {
+    return { ok: false, message: "Заказ не активен" };
+  }
+
+  await pool.query(
+    `UPDATE orders SET status = 'calling', calls_sent = 0, last_call_at = NULL, temp_admin_id = NULL WHERE id = $1`,
+    [orderId]
+  );
+
+  if (order.group_chat_id && order.topic_id) {
+    await bot.api
+      .sendMessage(Number(order.group_chat_id), "🔄 Заказ возвращён в созыв для смены.", {
+        message_thread_id: Number(order.topic_id),
+      })
+      .catch(() => {});
+  }
+
+  await sendCallPing(bot, orderId);
+  await logAudit(actorId, "admin", "order.returned", "order", orderId);
+  await emitEvent("order.updated", "all", { orderId, status: "calling" });
+  return { ok: true, message: "Заказ возвращён в созыв" };
 }
 
 export async function closeOrder(bot: Bot, orderId: number, closedByAdminId: number) {
@@ -511,11 +552,18 @@ export async function closeOrder(bot: Bot, orderId: number, closedByAdminId: num
     [orderId, closedByAdminId]
   );
 
-  // Проверяем: если закрытый заказ освободил основного админа другого клиента, у которого активна подмена — снимаем временного!
   await releaseTempIfMainFreed(bot, closedByAdminId);
 
   const primaryAdminId = Number(order.temp_admin_id ?? order.main_admin_id ?? closedByAdminId);
   await sendFarewellAndRateButton(bot, orderId, Number(order.client_id), primaryAdminId);
+
+  if (order.group_chat_id && order.topic_id) {
+    await bot.api
+      .sendMessage(Number(order.group_chat_id), "🏁 Диалог закрыт админом. Ожидаем оценку и отзыв клиента.", {
+        message_thread_id: Number(order.topic_id),
+      })
+      .catch(() => {});
+  }
 
   await logAudit(closedByAdminId, "admin", "order.close", "order", orderId);
   await emitEvent("order.closed", "all", { orderId, clientId: order.client_id, adminId: closedByAdminId });
@@ -528,7 +576,6 @@ export async function releaseTempIfMainFreed(bot: Bot, freedAdminId: number) {
   const { rows: admRows } = await pool.query("SELECT display_name FROM admins WHERE telegram_id = $1", [freedAdminId]);
   const adminName = admRows[0]?.display_name ?? "Ваш админ";
 
-  // Находим клиентов, у которых этот админ основной и есть активные временные админы
   const { rows: affected } = await pool.query(
     `
     SELECT DISTINCT ca_temp.client_id

@@ -18,12 +18,14 @@ export const config = {
   webhookUrl: process.env.WEBHOOK_URL ?? "",
   webhookSecret: process.env.WEBHOOK_SECRET ?? "",
   ownerTelegramId: Number(requireEnv("OWNER_TELEGRAM_ID", "100000001")),
+  ownerDisplayName: process.env.OWNER_DISPLAY_NAME ?? "Владелец",
+  ownerTag: process.env.OWNER_TAG ?? "@opora_owner",
   storageChannelId: process.env.STORAGE_CHANNEL_ID ? Number(process.env.STORAGE_CHANNEL_ID) : null,
   projectChannelId: process.env.PROJECT_CHANNEL_ID ? Number(process.env.PROJECT_CHANNEL_ID) : null,
   operatorCustomEmojiId: process.env.OPERATOR_CUSTOM_EMOJI_ID || "",
-  webappUrl: process.env.WEBAPP_URL ?? "http://localhost:3000",
+  webappUrl: (process.env.WEBAPP_URL ?? process.env.NEXT_PUBLIC_WEBAPP_URL ?? "").replace(/\/$/, ""),
   internalApiSecret: process.env.INTERNAL_API_SECRET ?? "dev_secret",
   crisisHelpText:
     process.env.CRISIS_HELP_TEXT ??
-    "Если вам сейчас тяжело и есть мысли навредить себе — пожалуйста, обратитесь за срочной помощью: 112 (единый номер экстренных служб) или бесплатная линия психологической помощи. Мы уже позвали всю свободную смену, чтобы поддержать вас.",
+    "Если вам сейчас тяжело и есть мысли навредить себе — пожалуйста, обратитесь за срочной помощью прямо сейчас: 112 (единый номер экстренных служб) или бесплатная круглосуточная линия психологической помощи. Мы уже позвали всю свободную смену, чтобы поддержать вас.",
 };

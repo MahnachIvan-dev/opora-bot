@@ -34,7 +34,6 @@ export async function recordMutualMessage(
       if (diffDays === 1) {
         nextDays = Number(s.current_days) + 1;
       } else if (diffDays === 2 && pausesLeft > 0) {
-        // Пропуск 1 дня закрывается паузой из запаса
         pausesLeft -= 1;
         nextDays = Number(s.current_days) + 1;
         const missed = new Date(new Date(today).getTime() - 86_400_000).toISOString().slice(0, 10);

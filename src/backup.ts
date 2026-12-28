@@ -32,9 +32,7 @@ export async function runBackup(
     const stat = await fs.stat(tmpFile);
     const caption = `💾 Бэкап (${kind}) — ${new Date().toLocaleString("ru-RU")}\nРазмер: ${(stat.size / 1024).toFixed(1)} КБ`;
 
-    const msg = await bot.api.sendDocument(storageChatId, new InputFile(tmpFile, filename), {
-      caption,
-    });
+    const msg = await bot.api.sendDocument(storageChatId, new InputFile(tmpFile, filename), { caption });
 
     const { rows } = await pool.query(
       `INSERT INTO backups (kind, storage_chat_id, storage_message_id, file_id, file_size_bytes, triggered_by)
@@ -43,7 +41,6 @@ export async function runBackup(
       [kind, storageChatId, msg.message_id, msg.document?.file_id ?? null, stat.size, triggeredBy ?? null]
     );
 
-    // Храним последние 7 бэкапов данного типа, более старые удаляем из канала-склада
     const { rows: oldBackups } = await pool.query(
       `SELECT id, storage_chat_id, storage_message_id FROM backups
        WHERE kind = $1

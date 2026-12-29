@@ -339,7 +339,7 @@ CREATE TRIGGER trg_realtime_events_notify
   FOR EACH ROW EXECUTE FUNCTION notify_realtime_event();
 
 
--- v4 upgrades
+-- v5 upgrades
 ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS snow_enabled BOOLEAN NOT NULL DEFAULT TRUE;
 ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS operator_name TEXT NOT NULL DEFAULT 'Weriti';
 ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS operator_custom_emoji_id TEXT;
@@ -353,7 +353,15 @@ ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS weriti_wait_text TEXT;
 ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS weriti_connected_text TEXT;
 ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS weriti_rated_text TEXT;
 ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS weriti_thanks_text TEXT;
+ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS weriti_off_hours_text TEXT;
+ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS crisis_help_enabled BOOLEAN NOT NULL DEFAULT TRUE;
 ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS crisis_help_text TEXT;
+ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS shift_hours_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS shift_start_hour SMALLINT NOT NULL DEFAULT 9;
+ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS shift_end_hour SMALLINT NOT NULL DEFAULT 23;
+ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS shift_tz_offset SMALLINT NOT NULL DEFAULT 3;
+ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS cast_default_rate SMALLINT NOT NULL DEFAULT 20;
+ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS cast_default_pin BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS streak_pauses_default INT NOT NULL DEFAULT 1;
 
 CREATE TABLE IF NOT EXISTS broadcasts (
@@ -361,6 +369,9 @@ CREATE TABLE IF NOT EXISTS broadcasts (
   audience       TEXT NOT NULL CHECK (audience IN ('all', 'streak', 'admins')),
   text           TEXT NOT NULL,
   image_data_url TEXT,
+  pin_message    BOOLEAN NOT NULL DEFAULT FALSE,
+  rate_per_sec   SMALLINT NOT NULL DEFAULT 20,
+  scheduled_at   TIMESTAMPTZ,
   status         TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'sending', 'sent', 'failed')),
   sent_count     INT NOT NULL DEFAULT 0,
   failed_count   INT NOT NULL DEFAULT 0,
@@ -368,5 +379,9 @@ CREATE TABLE IF NOT EXISTS broadcasts (
   created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   finished_at    TIMESTAMPTZ
 );
+
+ALTER TABLE broadcasts ADD COLUMN IF NOT EXISTS pin_message BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE broadcasts ADD COLUMN IF NOT EXISTS rate_per_sec SMALLINT NOT NULL DEFAULT 20;
+ALTER TABLE broadcasts ADD COLUMN IF NOT EXISTS scheduled_at TIMESTAMPTZ;
 
 COMMIT;

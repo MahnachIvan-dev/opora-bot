@@ -1,6 +1,4 @@
--- 001_init.sql
--- Полная начальная схема БД проекта «Точка опоры»
--- Выполните в Supabase -> SQL Editor -> Run (или командой npm run migrate)
+-- 001_init.sql (v2 — полная схема + поля интервалов созыва и участия владельца)
 
 BEGIN;
 
@@ -17,9 +15,11 @@ CREATE TABLE IF NOT EXISTS app_settings (
   owner_id                    BIGINT NOT NULL,
   call_mode                   TEXT NOT NULL DEFAULT 'all' CHECK (call_mode IN ('all', 'choose')),
   call_count                  INT NOT NULL DEFAULT 5 CHECK (call_count BETWEEN 1 AND 20),
+  call_interval_sec           INT NOT NULL DEFAULT 60 CHECK (call_interval_sec BETWEEN 15 AND 1800),
   default_max_clients         INT NOT NULL DEFAULT 2 CHECK (default_max_clients BETWEEN 1 AND 50),
   quiet_hours                 INT NOT NULL DEFAULT 12 CHECK (quiet_hours BETWEEN 1 AND 168),
   fallback_mode               TEXT NOT NULL DEFAULT 'offer' CHECK (fallback_mode IN ('call', 'offer')),
+  owner_takes_orders          BOOLEAN NOT NULL DEFAULT TRUE,
   vacation_days_current_month INT NOT NULL DEFAULT 7 CHECK (vacation_days_current_month BETWEEN 0 AND 31),
   vacation_days_next_month    INT NOT NULL DEFAULT 7 CHECK (vacation_days_next_month BETWEEN 0 AND 31),
   storage_channel_id          BIGINT,
@@ -32,6 +32,9 @@ CREATE TABLE IF NOT EXISTS app_settings (
   owner_has_premium           BOOLEAN NOT NULL DEFAULT FALSE,
   updated_at                  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS call_interval_sec INT NOT NULL DEFAULT 60;
+ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS owner_takes_orders BOOLEAN NOT NULL DEFAULT TRUE;
 
 DROP TRIGGER IF EXISTS trg_app_settings_updated_at ON app_settings;
 CREATE TRIGGER trg_app_settings_updated_at
@@ -74,6 +77,8 @@ CREATE TABLE IF NOT EXISTS admins (
   created_at                TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at                TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE admins ADD COLUMN IF NOT EXISTS avatar_data_url TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_admins_active_category
   ON admins (category) WHERE is_active = TRUE;
@@ -167,6 +172,8 @@ CREATE TABLE IF NOT EXISTS orders (
   created_at              TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at              TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS awaiting_review BOOLEAN NOT NULL DEFAULT FALSE;
 
 CREATE INDEX IF NOT EXISTS idx_orders_client_active
   ON orders (client_id)
@@ -330,5 +337,36 @@ DROP TRIGGER IF EXISTS trg_realtime_events_notify ON realtime_events;
 CREATE TRIGGER trg_realtime_events_notify
   AFTER INSERT ON realtime_events
   FOR EACH ROW EXECUTE FUNCTION notify_realtime_event();
+
+
+-- v4 upgrades
+ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS snow_enabled BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS operator_name TEXT NOT NULL DEFAULT 'Weriti';
+ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS operator_custom_emoji_id TEXT;
+ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS operator_emoji_fallback TEXT NOT NULL DEFAULT '✨';
+ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS bot_welcome_message_id BIGINT;
+ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS bot_welcome_text TEXT;
+ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS bot_welcome_entities JSONB;
+ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS bot_welcome_media_type TEXT;
+ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS bot_welcome_file_id TEXT;
+ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS weriti_wait_text TEXT;
+ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS weriti_connected_text TEXT;
+ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS weriti_rated_text TEXT;
+ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS weriti_thanks_text TEXT;
+ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS crisis_help_text TEXT;
+ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS streak_pauses_default INT NOT NULL DEFAULT 1;
+
+CREATE TABLE IF NOT EXISTS broadcasts (
+  id             BIGSERIAL PRIMARY KEY,
+  audience       TEXT NOT NULL CHECK (audience IN ('all', 'streak', 'admins')),
+  text           TEXT NOT NULL,
+  image_data_url TEXT,
+  status         TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'sending', 'sent', 'failed')),
+  sent_count     INT NOT NULL DEFAULT 0,
+  failed_count   INT NOT NULL DEFAULT 0,
+  created_by     BIGINT NOT NULL,
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  finished_at    TIMESTAMPTZ
+);
 
 COMMIT;

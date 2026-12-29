@@ -2,9 +2,17 @@ import http from "node:http";
 import pg from "pg";
 import { Bot, webhookCallback } from "grammy";
 import { config } from "./config.js";
-import { createOrderFlow, closeOrder, finalizeTopicWithRating, returnOrderToCall } from "./orders.js";
+import {
+  createOrderFlow,
+  closeOrder,
+  finalizeTopicWithRating,
+  returnOrderToCall,
+  setupTopicAndNotifyForOrder,
+  sendOperatorMessage,
+  executeBroadcast,
+} from "./orders.js";
 import { runBackup } from "./backup.js";
-import { pool } from "./db.js";
+import { pool, ensureSettings } from "./db.js";
 
 interface SseClient {
   id: number;
@@ -15,7 +23,7 @@ const sseClients = new Set<SseClient>();
 let clientSeq = 0;
 let listenerClient: pg.Client | null = null;
 
-export async function startPgListener() {
+export async function startPgListener(bot: Bot) {
   listenerClient = new pg.Client({
     connectionString: config.databaseUrl,
     ssl:
@@ -27,7 +35,7 @@ export async function startPgListener() {
   await listenerClient.connect();
   await listenerClient.query("LISTEN realtime_events");
 
-  listenerClient.on("notification", (msg) => {
+  listenerClient.on("notification", async (msg) => {
     if (!msg.payload) return;
     let parsed: any;
     try {
@@ -36,9 +44,38 @@ export async function startPgListener() {
       return;
     }
 
-    const frame = `id: ${parsed.id}\nevent: ${parsed.eventType}\ndata: ${JSON.stringify(parsed)}\n\n`;
+    // 1. Рассылаем всем SSE-клиентам мгновенно
+    const frame = `id: ${parsed.id}
+event: ${parsed.eventType}
+data: ${JSON.stringify(parsed)}
+
+`;
     for (const c of sseClients) {
       c.res.write(frame);
+    }
+
+    // 2. Мост БД -> Бот: если мини-приложение создало действие без прямого доступа к BOT_INTERNAL_URL, бот исполняет его сам!
+    try {
+      const p = parsed.payload || {};
+      if (parsed.eventType === "order.created_web" && p.orderId) {
+        await setupTopicAndNotifyForOrder(bot, Number(p.orderId), true);
+      } else if (parsed.eventType === "order.close_web" && p.orderId) {
+        await closeOrder(bot, Number(p.orderId), Number(p.adminId || config.ownerTelegramId));
+      } else if (parsed.eventType === "order.return_web" && p.orderId) {
+        await returnOrderToCall(bot, Number(p.orderId), Number(p.adminId || config.ownerTelegramId));
+      } else if (parsed.eventType === "order.rated_web" && p.clientId) {
+        const settings = await ensureSettings();
+        const ratedMsg =
+          settings.weriti_rated_text ||
+          "Спасибо за оценку! Напишите короткий отзыв одним сообщением — он поможет нам стать лучше.";
+        await sendOperatorMessage(bot, Number(p.clientId), ratedMsg);
+      } else if (parsed.eventType === "broadcast.requested" && p.broadcastId) {
+        await executeBroadcast(bot, Number(p.broadcastId));
+      } else if (parsed.eventType === "backup.requested_web") {
+        await runBackup(bot, "manual", p.ownerId ? Number(p.ownerId) : undefined);
+      }
+    } catch (err) {
+      console.error("[pg-bridge] error handling event:", parsed.eventType, err);
     }
   });
 
@@ -46,7 +83,7 @@ export async function startPgListener() {
     console.error("[pg-listen] error:", err);
   });
 
-  console.log("[sse] PostgreSQL LISTEN realtime_events активен");
+  console.log("[sse] PostgreSQL LISTEN realtime_events активен (SSE + WebApp Bridge)");
 }
 
 export async function stopPgListener() {
@@ -61,7 +98,7 @@ function readJsonBody(req: http.IncomingMessage): Promise<any> {
     let raw = "";
     req.on("data", (chunk) => {
       raw += chunk;
-      if (raw.length > 1_000_000) reject(new Error("Слишком большой запрос"));
+      if (raw.length > 2_000_000) reject(new Error("Слишком большой запрос"));
     });
     req.on("end", () => {
       try {
@@ -95,7 +132,7 @@ export function startHttpServer(bot: Bot) {
 
     if (url.pathname === "/health" || url.pathname === "/") {
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, service: "opora-bot", version: "2.0.0" }));
+      res.end(JSON.stringify({ ok: true, service: "opora-bot", version: "4.0.0" }));
       return;
     }
 
@@ -110,7 +147,9 @@ export function startHttpServer(bot: Bot) {
         "Cache-Control": "no-cache, no-transform",
         Connection: "keep-alive",
       });
-      res.write(": connected\n\n");
+      res.write(": connected
+
+");
 
       const lastEventId = Number(req.headers["last-event-id"] ?? url.searchParams.get("lastEventId") ?? 0);
       if (lastEventId > 0) {
@@ -128,7 +167,11 @@ export function startHttpServer(bot: Bot) {
             payload: r.payload,
             createdAt: r.created_at,
           };
-          res.write(`id: ${data.id}\nevent: ${data.eventType}\ndata: ${JSON.stringify(data)}\n\n`);
+          res.write(`id: ${data.id}
+event: ${data.eventType}
+data: ${JSON.stringify(data)}
+
+`);
         }
       }
 
@@ -136,8 +179,10 @@ export function startHttpServer(bot: Bot) {
       sseClients.add(client);
 
       const ping = setInterval(() => {
-        res.write(": ping\n\n");
-      }, 20_000);
+        res.write(": ping
+
+");
+      }, 15_000);
 
       req.on("close", () => {
         clearInterval(ping);
@@ -189,10 +234,19 @@ export function startHttpServer(bot: Bot) {
           return;
         }
 
+        if (url.pathname === "/internal/broadcast") {
+          await executeBroadcast(bot, Number(body.broadcastId));
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+
         if (url.pathname === "/internal/rated") {
-          await bot.api
-            .sendMessage(Number(body.clientId), "Спасибо за оценку! Напишите короткий отзыв одним сообщением — он поможет нам стать лучше.")
-            .catch(() => {});
+          const settings = await ensureSettings();
+          const ratedMsg =
+            settings.weriti_rated_text ||
+            "Спасибо за оценку! Напишите короткий отзыв одним сообщением — он поможет нам стать лучше.";
+          await sendOperatorMessage(bot, Number(body.clientId), ratedMsg);
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ ok: true }));
           return;

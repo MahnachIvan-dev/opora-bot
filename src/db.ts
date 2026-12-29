@@ -22,10 +22,25 @@ export interface AppSettings {
   quiet_hours: number;
   fallback_mode: "call" | "offer";
   owner_takes_orders: boolean;
+  snow_enabled: boolean;
   vacation_days_current_month: number;
   vacation_days_next_month: number;
+  streak_pauses_default: number;
   storage_channel_id: string | null;
   project_channel_id: string | null;
+  operator_name: string;
+  operator_custom_emoji_id: string | null;
+  operator_emoji_fallback: string;
+  bot_welcome_message_id: string | null;
+  bot_welcome_text: string | null;
+  bot_welcome_entities: any[] | null;
+  bot_welcome_media_type: string | null;
+  bot_welcome_file_id: string | null;
+  weriti_wait_text: string | null;
+  weriti_connected_text: string | null;
+  weriti_rated_text: string | null;
+  weriti_thanks_text: string | null;
+  crisis_help_text: string | null;
   bye_template_message_id: string | null;
   bye_template_text: string | null;
   bye_template_entities: any[] | null;
@@ -41,8 +56,36 @@ export async function ensureSchemaUpgrades() {
   await pool.query(`
     ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS call_interval_sec INT NOT NULL DEFAULT 60;
     ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS owner_takes_orders BOOLEAN NOT NULL DEFAULT TRUE;
+    ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS snow_enabled BOOLEAN NOT NULL DEFAULT TRUE;
+    ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS operator_name TEXT NOT NULL DEFAULT 'Weriti';
+    ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS operator_custom_emoji_id TEXT;
+    ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS operator_emoji_fallback TEXT NOT NULL DEFAULT '✨';
+    ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS bot_welcome_message_id BIGINT;
+    ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS bot_welcome_text TEXT;
+    ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS bot_welcome_entities JSONB;
+    ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS bot_welcome_media_type TEXT;
+    ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS bot_welcome_file_id TEXT;
+    ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS weriti_wait_text TEXT;
+    ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS weriti_connected_text TEXT;
+    ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS weriti_rated_text TEXT;
+    ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS weriti_thanks_text TEXT;
+    ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS crisis_help_text TEXT;
+    ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS streak_pauses_default INT NOT NULL DEFAULT 1;
     ALTER TABLE admins ADD COLUMN IF NOT EXISTS avatar_data_url TEXT;
     ALTER TABLE orders ADD COLUMN IF NOT EXISTS awaiting_review BOOLEAN NOT NULL DEFAULT FALSE;
+
+    CREATE TABLE IF NOT EXISTS broadcasts (
+      id             BIGSERIAL PRIMARY KEY,
+      audience       TEXT NOT NULL CHECK (audience IN ('all', 'streak', 'admins')),
+      text           TEXT NOT NULL,
+      image_data_url TEXT,
+      status         TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'sending', 'sent', 'failed')),
+      sent_count     INT NOT NULL DEFAULT 0,
+      failed_count   INT NOT NULL DEFAULT 0,
+      created_by     BIGINT NOT NULL,
+      created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      finished_at    TIMESTAMPTZ
+    );
   `);
   schemaUpgraded = true;
 }
@@ -75,19 +118,38 @@ export async function ensureSettings(): Promise<AppSettings> {
     `
     INSERT INTO app_settings (
       id, owner_id, storage_channel_id, project_channel_id,
-      bye_template_text, call_interval_sec, owner_takes_orders
+      operator_name, operator_custom_emoji_id, operator_emoji_fallback,
+      bot_welcome_text, weriti_wait_text, weriti_connected_text,
+      weriti_rated_text, weriti_thanks_text, crisis_help_text,
+      bye_template_text, call_interval_sec, owner_takes_orders, snow_enabled
     )
     VALUES (
       1, $1, $2, $3,
-      'Общение завершено. С вами был(а) {admin_name}. Будем рады вашей оценке!',
-      60, TRUE
+      'Weriti', $4, '✨',
+      'Добро пожаловать в Точку опоры 🧡
+
+Здесь можно позвать живого собеседника или расклад таро. Ваша личность скрыта по умолчанию.',
+      'Здравствуйте! Ожидайте, сейчас мы подберём вам админа.',
+      'Приятного общения! Если захотите закрыть обращение, отправьте команду /close.',
+      'Спасибо за оценку! Напишите короткий отзыв одним сообщением — он поможет нам стать лучше.',
+      'Спасибо за ваш отзыв! Будем рады видеть вас снова.',
+      $5,
+      'Обращение закрыто. С вами был(а) {admin_name}. Оцените админа в мини-приложении по кнопке ниже.',
+      60, TRUE, TRUE
     )
     ON CONFLICT (id) DO UPDATE
     SET owner_id = EXCLUDED.owner_id,
         storage_channel_id = COALESCE(EXCLUDED.storage_channel_id, app_settings.storage_channel_id),
-        project_channel_id = COALESCE(EXCLUDED.project_channel_id, app_settings.project_channel_id);
+        project_channel_id = COALESCE(EXCLUDED.project_channel_id, app_settings.project_channel_id),
+        operator_custom_emoji_id = COALESCE(app_settings.operator_custom_emoji_id, EXCLUDED.operator_custom_emoji_id);
     `,
-    [config.ownerTelegramId, config.storageChannelId, config.projectChannelId]
+    [
+      config.ownerTelegramId,
+      config.storageChannelId,
+      config.projectChannelId,
+      config.operatorCustomEmojiId || null,
+      config.crisisHelpText,
+    ]
   );
 
   await pool.query(

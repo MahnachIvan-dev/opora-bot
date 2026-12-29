@@ -1,18 +1,48 @@
 import cron from "node-cron";
 import { Bot } from "grammy";
 import { pool, ensureSettings, emitEvent } from "./db.js";
-import { sendCallPing, getFreeAdmins, ensureTempPin, sendAdminGreeting } from "./orders.js";
+import {
+  sendCallPing,
+  getFreeAdmins,
+  ensureTempPin,
+  sendConnectedFlow,
+  sendOperatorMessage,
+  setupTopicAndNotifyForOrder,
+  executeBroadcast,
+} from "./orders.js";
 import { runBackup } from "./backup.js";
 
 export function startScheduler(bot: Bot) {
-  // 1. Проверка повторных созывов каждые 15 секунд с учётом настраиваемого call_interval_sec
-  const callTimer = setInterval(async () => {
+  // 1. Быстрая проверка каждые 10 секунд:
+  //    - заказы без созданной темы (если созданы с веба напрямую)
+  //    - отложенные рассылки из мини-приложения
+  //    - повторные созывы с учётом call_interval_sec
+  const fastTimer = setInterval(async () => {
     try {
+      const { rows: uninitOrders } = await pool.query(
+        `SELECT id FROM orders
+         WHERE status IN ('calling', 'active')
+           AND card_message_id IS NULL
+           AND created_at >= NOW() - INTERVAL '1 hour'
+         ORDER BY id ASC LIMIT 5`
+      );
+      for (const o of uninitOrders) {
+        await setupTopicAndNotifyForOrder(bot, Number(o.id), true);
+      }
+
+      const { rows: pendingBroadcasts } = await pool.query(
+        `SELECT id FROM broadcasts WHERE status = 'pending' ORDER BY id ASC LIMIT 2`
+      );
+      for (const b of pendingBroadcasts) {
+        await executeBroadcast(bot, Number(b.id));
+      }
+
       const settings = await ensureSettings();
       const intervalSec = Math.max(15, Number(settings.call_interval_sec || 60));
       const { rows } = await pool.query(
         `SELECT id FROM orders
          WHERE status = 'calling'
+           AND card_message_id IS NOT NULL
            AND (last_call_at IS NULL OR last_call_at <= NOW() - ($1 || ' seconds')::interval)`,
         [intervalSec]
       );
@@ -20,11 +50,11 @@ export function startScheduler(bot: Bot) {
         await sendCallPing(bot, Number(row.id));
       }
     } catch (e) {
-      console.error("[scheduler:calls] error:", e);
+      console.error("[scheduler:fast] error:", e);
     }
-  }, 15_000);
+  }, 10_000);
 
-  // 2. Проверка quiet_hours и «подождать сутки» каждые 15 минут (п. 4 ТЗ)
+  // 2. Проверка quiet_hours и «подождать сутки» каждые 15 минут
   const quietTask = cron.schedule("*/15 * * * *", async () => {
     try {
       const settings = await ensureSettings();
@@ -55,13 +85,12 @@ export function startScheduler(bot: Bot) {
               [order.id, temp.telegram_id]
             );
             await ensureTempPin(Number(order.client_id), Number(temp.telegram_id));
-            await bot.api
-              .sendMessage(
-                Number(order.client_id),
-                `${order.main_admin_name} не отвечает, с вами ${temp.display_name}. ${order.main_admin_name} остаётся вашим админом.`
-              )
-              .catch(() => {});
-            await sendAdminGreeting(bot, Number(order.client_id), Number(temp.telegram_id));
+            await sendOperatorMessage(
+              bot,
+              Number(order.client_id),
+              `${order.main_admin_name} не отвечает, с вами ${temp.display_name}. ${order.main_admin_name} остаётся вашим админом.`
+            );
+            await sendConnectedFlow(bot, Number(order.client_id), Number(temp.telegram_id));
             if (order.group_chat_id && order.topic_id) {
               await bot.api
                 .sendMessage(
@@ -119,12 +148,11 @@ export function startScheduler(bot: Bot) {
 
       for (const w of waited) {
         await pool.query(`UPDATE orders SET wait_reminded = TRUE WHERE id = $1`, [w.id]);
-        await bot.api
-          .sendMessage(
-            Number(w.client_id),
-            `Прошли сутки, а ${w.main_admin_name} всё ещё не ответил(а). Если захотите, вы всегда можете взять временного админа в мини-приложении — мы больше не будем напоминать.`
-          )
-          .catch(() => {});
+        await sendOperatorMessage(
+          bot,
+          Number(w.client_id),
+          `Прошли сутки, а ${w.main_admin_name} всё ещё не ответил(а). Если захотите, вы всегда можете взять временного админа в мини-приложении — мы больше не будем напоминать.`
+        );
       }
     } catch (e) {
       console.error("[cron:quiet_hours] error:", e);
@@ -162,7 +190,7 @@ export function startScheduler(bot: Bot) {
   });
 
   return () => {
-    clearInterval(callTimer);
+    clearInterval(fastTimer);
     quietTask.stop();
     groupsTask.stop();
     dailyBackup.stop();

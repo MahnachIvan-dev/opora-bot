@@ -9,6 +9,7 @@ import {
   emitEvent,
   logAudit,
   DEFAULT_BOT_WELCOME,
+  WelcomeButton,
 } from "./db.js";
 import { detectSelfHarm } from "./safety.js";
 import { recordMutualMessage } from "./streak.js";
@@ -16,9 +17,12 @@ import {
   createOrderFlow,
   claimOrder,
   closeOrder,
+  approveAdminChange,
   returnOrderToCall,
   finalizeTopicWithRating,
   sendOperatorMessage,
+  sendAdminTagPicker,
+  setClientActiveOrder,
 } from "./orders.js";
 import { runBackup } from "./backup.js";
 import { startScheduler } from "./scheduler.js";
@@ -28,7 +32,7 @@ const bot = new Bot(config.botToken);
 
 const pendingCapture = new Map<
   number,
-  { mode: "greeting" | "bye" | "post" | "welcome" | "weriti"; targetAdminId?: number }
+  { mode: "greeting" | "bye" | "post" | "welcome" | "weriti" | "wemoji"; targetAdminId?: number }
 >();
 
 const pendingGroupLeaves = new Map<number, NodeJS.Timeout>();
@@ -46,18 +50,62 @@ async function upsertUser(from: { id: number; first_name?: string; username?: st
   );
 }
 
-async function buildClientStartKeyboard(userId: number) {
-  const { rows } = await pool.query<{ anonymous_mode: boolean }>(
-    "SELECT anonymous_mode FROM users WHERE telegram_id = $1",
+// Собираем клавиатуру главного приветствия:
+// - Системные кнопки: Позвать админа / Позвать таро (+ Мои диалоги если >0 активных) — БЕЗ анонимности!
+// - Дополнительные инлайн-кнопки владельца (ссылка/текст, премиум-эмодзи icon_custom_emoji_id, цвет style)
+async function buildClientStartMarkup(userId: number, includeStyled = true) {
+  const settings = await ensureSettings();
+  const { rows: activeOrders } = await pool.query(
+    `SELECT COUNT(*)::int AS cnt FROM orders
+     WHERE client_id = $1 AND status IN ('active', 'close_requested', 'change_requested', 'calling', 'queued')`,
     [userId]
   );
-  const anon = rows[0]?.anonymous_mode ?? true;
+  const activeCount = Number(activeOrders[0]?.cnt ?? 0);
 
-  return new InlineKeyboard()
-    .text("💬 Позвать админа", "order:chat")
-    .text("🃏 Позвать таро", "order:tarot")
-    .row()
-    .text(anon ? "🙈 Анонимно: ВКЛ" : "👁 Анонимно: ВЫКЛ", "toggle:anon");
+  const rows: any[][] = [
+    [
+      { text: "💬 Позвать админа", callback_data: "order:chat" },
+      { text: "🃏 Позвать таро", callback_data: "order:tarot" },
+    ],
+  ];
+
+  if (activeCount > 0) {
+    rows.push([{ text: `👥 Мои диалоги (${activeCount})`, callback_data: "client:chats" }]);
+  }
+
+  const customButtons: WelcomeButton[] = Array.isArray(settings.welcome_buttons) ? settings.welcome_buttons : [];
+  if (customButtons.length > 0) {
+    const byRow = new Map<number, any[]>();
+    customButtons.forEach((btn, idx) => {
+      if (!btn?.text || !btn?.value) return;
+      const rowNum = Number.isFinite(Number(btn.row)) ? Number(btn.row) : idx;
+      const obj: any = { text: String(btn.text).slice(0, 64) };
+      if (btn.kind === "url") {
+        const url = String(btn.value).trim();
+        if (!/^https?:\/\/|^tg:\/\//i.test(url)) return;
+        obj.url = url;
+      } else {
+        obj.callback_data = `wbtn:${btn.id || idx}`;
+      }
+      if (includeStyled) {
+        if (btn.icon_custom_emoji_id && /^\d{10,}$/.test(String(btn.icon_custom_emoji_id).trim())) {
+          obj.icon_custom_emoji_id = String(btn.icon_custom_emoji_id).trim();
+        }
+        if (btn.style && ["primary", "success", "danger"].includes(btn.style)) {
+          obj.style = btn.style;
+        }
+      }
+      if (!byRow.has(rowNum)) byRow.set(rowNum, []);
+      byRow.get(rowNum)!.push(obj);
+    });
+    const sortedRowKeys = Array.from(byRow.keys()).sort((a, b) => a - b);
+    for (const rk of sortedRowKeys) {
+      const r = byRow.get(rk)!;
+      if (r.length > 0) rows.push(r);
+    }
+  }
+
+  return { inline_keyboard: rows };
 }
 
 function buildStaffPanelKeyboard(isOwner: boolean) {
@@ -66,7 +114,7 @@ function buildStaffPanelKeyboard(isOwner: boolean) {
     .text("📊 Мой статус", "staff:status")
     .row()
     .text("🏖 Выходной сегодня", "staff:vac_today")
-    .text("💧 Моя Капля", "staff:pet")
+    .text("🔥 Опорыш", "staff:pet")
     .row()
     .text("✍️ Моё приветствие", "staff:greeting");
 
@@ -75,16 +123,15 @@ function buildStaffPanelKeyboard(isOwner: boolean) {
       .text("👋 Главное приветствие", "owner:welcome")
       .text("✨ Эмодзи Weriti", "owner:weriti")
       .row()
+      .text("🎨 ID эмодзи для кнопки", "owner:wemoji")
       .text("🏁 Шаблон прощания", "owner:bye")
-      .text("📈 Сводка дня", "owner:stats")
       .row()
+      .text("📈 Сводка дня", "owner:stats")
       .text("💾 Бэкап сейчас", "owner:backup");
   }
   return kb;
 }
 
-// Безопасная привязка группы: НЕ обнуляет chat_id у старой строки (не ломает FK orders.group_chat_id!)
-// и НЕ нарушает UNIQUE work_groups_chat_id_key!
 async function tryConnectGroupByCode(chat: any, rawText: string): Promise<boolean> {
   const match = rawText.match(/OPORA-[A-Z0-9]{6}/i);
   if (!match) return false;
@@ -109,14 +156,12 @@ async function tryConnectGroupByCode(chat: any, rawText: string): Promise<boolea
   const pendingRow = rows[0];
   let connectedGroupId = Number(pendingRow.id);
 
-  // Проверяем, была ли эта группа уже когда-то в таблице work_groups
   const { rows: existingByChat } = await pool.query(
     `SELECT id FROM work_groups WHERE chat_id = $1 LIMIT 1`,
     [chat.id]
   );
 
   if (existingByChat[0]) {
-    // Переиспользуем существующую строку (сохраняем целостность всех прошлых orders!)
     connectedGroupId = Number(existingByChat[0].id);
     await pool.query(
       `UPDATE work_groups
@@ -176,6 +221,97 @@ async function tryConnectGroupByCode(chat: any, rawText: string): Promise<boolea
   return true;
 }
 
+// Показать клиенту список его активных диалогов для мгновенного переключения между несколькими админами
+async function sendClientDialogsList(chatId: number, clientId: number) {
+  const { rows: uRows } = await pool.query("SELECT active_order_id FROM users WHERE telegram_id = $1", [clientId]);
+  const activeOrderId = uRows[0]?.active_order_id ? Number(uRows[0].active_order_id) : null;
+
+  const { rows: orders } = await pool.query(
+    `SELECT o.id, o.category, o.status,
+            COALESCE(atemp.display_name, am.display_name, 'Поиск админа...') AS admin_name,
+            COALESCE(atemp.tag, am.tag, '') AS admin_tag
+     FROM orders o
+     LEFT JOIN admins am ON am.telegram_id = o.main_admin_id
+     LEFT JOIN admins atemp ON atemp.telegram_id = o.temp_admin_id
+     WHERE o.client_id = $1
+       AND o.status IN ('active', 'close_requested', 'change_requested', 'calling', 'queued')
+     ORDER BY o.updated_at DESC`,
+    [clientId]
+  );
+
+  if (orders.length === 0) {
+    await sendOperatorMessage(bot, chatId, "У вас сейчас нет активных диалогов. Нажмите /start, чтобы позвать админа или таро.");
+    return;
+  }
+
+  const kb = new InlineKeyboard();
+  for (const o of orders) {
+    const isCurrent = Number(o.id) === activeOrderId;
+    const cat = o.category === "tarot" ? "Таро" : "Общение";
+    const statusIcon = isCurrent ? "🟠 " : "⚪ ";
+    kb.text(`${statusIcon}${o.admin_name} (${cat})${isCurrent ? " · активен" : ""}`, `switch_order:${o.id}`).row();
+  }
+  kb.text("➕ Позвать ещё админа", "order:chat").text("🃏 Позвать таро", "order:tarot");
+
+  await sendOperatorMessage(
+    bot,
+    chatId,
+    "Ваши активные диалоги. Нажмите на любого собеседника, чтобы писать ему — остальные диалоги при этом не закрываются:",
+    { reply_markup: kb }
+  );
+}
+
+// Совместное вступление к Опорышу по одноразовому коду (работает и из бота, и из мини-приложения)
+async function redeemPetCode(userId: number, rawCode: string): Promise<{ ok: boolean; message: string }> {
+  const code = rawCode.trim().toUpperCase();
+  const { rows: invRows } = await pool.query(
+    `SELECT i.*, p.name AS pet_name, p.owner_telegram_id
+     FROM pet_invites i
+     JOIN pets p ON p.id = i.pet_id
+     WHERE UPPER(i.token) = $1
+       AND i.revoked_at IS NULL
+       AND i.used_at IS NULL
+       AND i.expires_at > NOW()
+     LIMIT 1`,
+    [code]
+  );
+  const inv = invRows[0];
+  if (!inv) {
+    return { ok: false, message: "Код не найден, уже использован или истёк (действует 2 часа)." };
+  }
+  if (Number(inv.owner_telegram_id) === userId) {
+    return { ok: false, message: "Это ваш собственный код Опорыша." };
+  }
+
+  const { rows: already } = await pool.query(
+    "SELECT 1 FROM pet_members WHERE pet_id = $1 AND user_id = $2",
+    [inv.pet_id, userId]
+  );
+  if (already[0]) {
+    return { ok: true, message: `Вы уже растите «${inv.pet_name || "Опорыша"}» вместе с этим админом!` };
+  }
+
+  const { rows: cntRows } = await pool.query<{ cnt: number }>(
+    "SELECT COUNT(*)::int AS cnt FROM pet_members WHERE pet_id = $1",
+    [inv.pet_id]
+  );
+  if (Number(cntRows[0]?.cnt ?? 0) >= 3) {
+    return { ok: false, message: "У этого Опорыша уже максимум со-родителей (3 из 3)." };
+  }
+
+  await pool.query(
+    `INSERT INTO pet_members (pet_id, user_id, role) VALUES ($1, $2, 'co_parent') ON CONFLICT DO NOTHING`,
+    [inv.pet_id, userId]
+  );
+  await pool.query(
+    `UPDATE pet_invites SET used_by = $2, used_at = NOW(), client_id = $2 WHERE id = $1`,
+    [inv.id, userId]
+  );
+
+  await emitEvent("pet.updated", "all", { petId: Number(inv.pet_id), joinedUserId: userId });
+  return { ok: true, message: `🔥 Готово! Теперь вы вместе растите «${inv.pet_name || "Опорыша"}» в мини-приложении.` };
+}
+
 async function configureBotUi() {
   if (config.webappUrl.startsWith("https://")) {
     await bot.api
@@ -195,8 +331,10 @@ async function configureBotUi() {
   await bot.api
     .setMyCommands([
       { command: "start", description: "Начать и позвать собеседника" },
-      { command: "close", description: "Попросить закрыть текущий диалог" },
-      { command: "help", description: "Помощь и список команд" },
+      { command: "chats", description: "Мои активные диалоги и переключение" },
+      { command: "close", description: "Закрыть диалог или поменять админа" },
+      { command: "joinpet", description: "Растить Опорыша по коду админа" },
+      { command: "help", description: "Помощь и команды" },
     ])
     .catch(() => {});
 
@@ -207,11 +345,12 @@ async function configureBotUi() {
         { command: "panel", description: "Панель управления владельца и смены" },
         { command: "welcome", description: "Главное приветствие бота (/start)" },
         { command: "weriti", description: "Премиум-эмодзи оператора Weriti" },
+        { command: "wemoji", description: "Узнать ID премиум-эмодзи для кнопки" },
         { command: "greeting", description: "Приветствие админа (@tag или себе)" },
         { command: "bye", description: "Шаблон прощания ({admin_name})" },
         { command: "chats", description: "Активные диалоги" },
         { command: "stats", description: "Сводка заказов за сегодня" },
-        { command: "pet", description: "Забота о Капле и приглашение" },
+        { command: "pet", description: "Опорыш и одноразовый код на 2 ч" },
         { command: "cast", description: "Рассылка (all|streak|admins)" },
         { command: "post", description: "Закрепить пост в канале проекта" },
         { command: "backup", description: "Сделать бэкап в канал-склад" },
@@ -222,10 +361,18 @@ async function configureBotUi() {
     .catch(() => {});
 }
 
-// 1. /start — настраиваемое главное приветствие бота (из БД / /welcome) + клиентские кнопки
+// 1. /start — главное приветствие + кастомные инлайн-кнопки (ссылка/текст/премиум-эмодзи/цвет)
 bot.command("start", async (ctx) => {
   if (ctx.chat.type !== "private" || !ctx.from) return;
   await upsertUser(ctx.from);
+
+  // Поддержка диплинка /start pet_CODE
+  const startArg = (ctx.match ?? "").trim();
+  if (startArg.toLowerCase().startsWith("pet_")) {
+    const code = startArg.slice(4);
+    const res = await redeemPetCode(ctx.from.id, code);
+    await ctx.reply(res.message);
+  }
 
   const settings = await ensureSettings();
   const { isOwner, isAdmin } = await isStaff(ctx.from.id);
@@ -236,54 +383,48 @@ bot.command("start", async (ctx) => {
     await ensureOwnerAdminRow(ctx.from);
   }
 
-  const clientKb = await buildClientStartKeyboard(ctx.from.id);
+  const styledMarkup = await buildClientStartMarkup(ctx.from.id, true);
+  const plainMarkup = await buildClientStartMarkup(ctx.from.id, false);
   const welcomeText = settings.bot_welcome_text || DEFAULT_BOT_WELCOME;
 
-  let sent = false;
-  if (settings.bot_welcome_file_id && settings.bot_welcome_media_type === "photo") {
-    await bot.api
-      .sendPhoto(ctx.chat.id, settings.bot_welcome_file_id, {
+  const trySendWelcome = async (markup: any) => {
+    if (settings.bot_welcome_file_id && settings.bot_welcome_media_type === "photo") {
+      await bot.api.sendPhoto(ctx.chat.id, settings.bot_welcome_file_id, {
         caption: welcomeText,
         caption_entities: settings.bot_welcome_entities ?? undefined,
-        reply_markup: clientKb,
-      })
-      .then(() => {
-        sent = true;
-      })
-      .catch(() => {});
-  } else if (settings.bot_welcome_file_id && settings.bot_welcome_media_type === "video") {
-    await bot.api
-      .sendVideo(ctx.chat.id, settings.bot_welcome_file_id, {
-        caption: welcomeText,
-        caption_entities: settings.bot_welcome_entities ?? undefined,
-        reply_markup: clientKb,
-      })
-      .then(() => {
-        sent = true;
-      })
-      .catch(() => {});
-  } else if (settings.bot_welcome_file_id && settings.bot_welcome_media_type === "animation") {
-    await bot.api
-      .sendAnimation(ctx.chat.id, settings.bot_welcome_file_id, {
-        caption: welcomeText,
-        caption_entities: settings.bot_welcome_entities ?? undefined,
-        reply_markup: clientKb,
-      })
-      .then(() => {
-        sent = true;
-      })
-      .catch(() => {});
-  }
-
-  if (!sent) {
-    await bot.api
-      .sendMessage(ctx.chat.id, welcomeText, {
-        entities: settings.bot_welcome_entities ?? undefined,
-        reply_markup: clientKb,
-      })
-      .catch(async () => {
-        await ctx.reply(welcomeText, { reply_markup: clientKb });
+        reply_markup: markup,
       });
+      return;
+    }
+    if (settings.bot_welcome_file_id && settings.bot_welcome_media_type === "video") {
+      await bot.api.sendVideo(ctx.chat.id, settings.bot_welcome_file_id, {
+        caption: welcomeText,
+        caption_entities: settings.bot_welcome_entities ?? undefined,
+        reply_markup: markup,
+      });
+      return;
+    }
+    if (settings.bot_welcome_file_id && settings.bot_welcome_media_type === "animation") {
+      await bot.api.sendAnimation(ctx.chat.id, settings.bot_welcome_file_id, {
+        caption: welcomeText,
+        caption_entities: settings.bot_welcome_entities ?? undefined,
+        reply_markup: markup,
+      });
+      return;
+    }
+    await bot.api.sendMessage(ctx.chat.id, welcomeText, {
+      entities: settings.bot_welcome_entities ?? undefined,
+      reply_markup: markup,
+    });
+  };
+
+  try {
+    await trySendWelcome(styledMarkup);
+  } catch (e) {
+    console.warn("[start] fallback without custom button style/emoji:", e);
+    await trySendWelcome(plainMarkup).catch(async () => {
+      await ctx.reply(welcomeText, { reply_markup: plainMarkup });
+    });
   }
 
   if (isOwner || isAdmin) {
@@ -296,7 +437,7 @@ bot.command("start", async (ctx) => {
   }
 });
 
-// 2. /connect КОД — 100% надёжная привязка группы (даже при Privacy Mode!)
+// 2. /connect КОД для группы
 bot.command("connect", async (ctx) => {
   if (ctx.chat.type !== "supergroup" && ctx.chat.type !== "group") {
     await ctx.reply("Команду /connect OPORA-XXXXXX нужно отправлять прямо в рабочую группу админов.");
@@ -308,12 +449,25 @@ bot.command("connect", async (ctx) => {
   }
 });
 
-// 3. /panel и /help
+// 3. /joinpet КОД — ПЗ присоединяется к Опорышу админа
+bot.command("joinpet", async (ctx) => {
+  if (ctx.chat.type !== "private" || !ctx.from) return;
+  await upsertUser(ctx.from);
+  const code = (ctx.match ?? "").trim();
+  if (!code) {
+    await ctx.reply("Отправьте команду с кодом от админа: /joinpet OPR-XXXX");
+    return;
+  }
+  const res = await redeemPetCode(ctx.from.id, code);
+  await ctx.reply(res.message);
+});
+
+// 4. /panel, /help, /welcome, /weriti, /wemoji
 bot.command("panel", async (ctx) => {
   if (ctx.chat.type !== "private" || !ctx.from) return;
   const { isOwner, isAdmin } = await isStaff(ctx.from.id);
   if (!isOwner && !isAdmin) {
-    await ctx.reply("Панель доступна только команде. Нажмите /start, чтобы позвать собеседника.");
+    await sendClientDialogsList(ctx.chat.id, ctx.from.id);
     return;
   }
   await ctx.reply("🧡 Быстрое управление прямо из бота:", {
@@ -330,17 +484,18 @@ bot.command("help", async (ctx) => {
       [
         "👑 Команды владельца:",
         "/panel — быстрые кнопки управления",
-        "/welcome — задать главное приветствие бота на /start (с медиа и премиум-эмодзи)",
-        "/weriti — задать премиум-эмодзи (или имя) оператора Weriti",
+        "/welcome — главное приветствие бота на /start (с медиа и премиум-эмодзи)",
+        "/weriti — задать премиум-эмодзи оператора Weriti",
+        "/wemoji — узнать ID любого премиум-эмодзи для вставки в инлайн-кнопку",
         "/greeting [@tag] — сохранить приветствие админа (или своё)",
         "/bye — сохранить шаблон прощания ({admin_name})",
-        "/chats — активные чаты",
+        "/chats — активные диалоги",
         "/stats — сводка заказов сегодня",
-        "/cast all|streak|admins Текст — рассылка (берёт скорость и закрепление из мини-приложения)",
-        "/post — опубликовать и закрепить пост в канале проекта",
+        "/cast all|streak|admins Текст — рассылка",
+        "/post — закрепить пост в канале проекта",
         "/backup — сделать бэкап сейчас",
         "/addadmin <ID> <Имя> <@tag> <chat|tarot> — добавить админа",
-        "В группе: /connect OPORA-XXXXXX — подключить группу, /close — закрыть заказ, /ban и /unban — блокировка",
+        "В группе: /connect OPORA-XXXXXX, /close, /ban, /unban",
       ].join("\n")
     );
   } else if (isAdmin) {
@@ -350,7 +505,7 @@ bot.command("help", async (ctx) => {
         "/panel — быстрые кнопки",
         "/chats — ваши активные диалоги",
         "/status — загрузка, рейтинг, отпуск",
-        "/pet — забота о Капле и приглашение на 2 часа",
+        "/pet — Опорыш и одноразовый код для ПЗ на 2 часа",
         "/greeting — обновить своё приветствие",
         "В теме группы: /close — закрыть заказ, /return — вернуть заказ в созыв",
       ].join("\n")
@@ -358,23 +513,20 @@ bot.command("help", async (ctx) => {
   } else {
     await ctx.reply(
       [
-        "🧡 Команды клиента:",
-        "/start — позвать собеседника или таро",
-        "/close — попросить закрыть текущий диалог",
-        "Мини-приложение открывается по кнопке «Точка опоры» слева от поля ввода.",
+        "🧡 Команды:",
+        "/start — позвать админа или таро",
+        "/chats — переключиться между вашими админами (можно общаться сразу с несколькими)",
+        "/close — закрыть диалог или запросить смену админа",
+        "/joinpet КОД — присоединиться к совместному Опорышу админа",
       ].join("\n")
     );
   }
 });
 
-// 4. /welcome и /weriti
 bot.command("welcome", async (ctx) => {
   if (ctx.chat.type !== "private" || !ctx.from) return;
   const { isOwner } = await isStaff(ctx.from.id);
-  if (!isOwner) {
-    await ctx.reply("Команда доступна только владельцу.");
-    return;
-  }
+  if (!isOwner) return;
   pendingCapture.set(ctx.from.id, { mode: "welcome" });
   await ctx.reply(
     "Отправьте следующим сообщением главное приветствие бота для команды /start (текст, премиум-эмодзи, фото, видео или гифку) — сохраню один в один."
@@ -384,10 +536,7 @@ bot.command("welcome", async (ctx) => {
 bot.command("weriti", async (ctx) => {
   if (ctx.chat.type !== "private" || !ctx.from) return;
   const { isOwner } = await isStaff(ctx.from.id);
-  if (!isOwner) {
-    await ctx.reply("Команда доступна только владельцу.");
-    return;
-  }
+  if (!isOwner) return;
 
   const entities = ctx.message?.entities ?? [];
   const customEnt = entities.find((e) => e.type === "custom_emoji") as any;
@@ -398,24 +547,38 @@ bot.command("weriti", async (ctx) => {
       [customEnt.custom_emoji_id, fallbackEmoji]
     );
     await emitEvent("settings.updated", "all", { operatorCustomEmojiId: customEnt.custom_emoji_id });
-    await sendOperatorMessage(bot, ctx.chat.id, "Готово! Премиум-эмодзи оператора сохранён. Так будут выглядеть мои сообщения клиентам.");
+    await sendOperatorMessage(bot, ctx.chat.id, "Готово! Премиум-эмодзи оператора сохранён.");
     return;
   }
 
   pendingCapture.set(ctx.from.id, { mode: "weriti" });
-  await ctx.reply(
-    "Отправьте следующим сообщением ваш премиум-эмодзи для оператора Weriti (можно просто один эмодзи, или «Имя [премиум-эмодзи]»). Я автоматически достану его ID и покажу предпросмотр."
-  );
+  await ctx.reply("Отправьте следующим сообщением премиум-эмодзи для оператора Weriti — я достану его ID автоматически.");
+});
+
+// /wemoji — удобная команда, чтобы получить ID любого премиум-эмодзи и вставить его в конструктор кнопок приветствия
+bot.command("wemoji", async (ctx) => {
+  if (ctx.chat.type !== "private" || !ctx.from) return;
+  const { isOwner } = await isStaff(ctx.from.id);
+  if (!isOwner) return;
+
+  const customEnt = (ctx.message?.entities ?? []).find((e) => e.type === "custom_emoji") as any;
+  if (customEnt) {
+    await ctx.reply(`ID премиум-эмодзи (нажмите чтобы скопировать):\n\`${customEnt.custom_emoji_id}\``, {
+      parse_mode: "Markdown",
+    });
+    return;
+  }
+  pendingCapture.set(ctx.from.id, { mode: "wemoji" });
+  await ctx.reply("Отправьте следующим сообщением нужный премиум-эмодзи — я пришлю его ID, чтобы вы вставили его в кнопку приветствия в мини-приложении.");
 });
 
 async function sendAdminChats(chatId: number, staffId: number) {
   const { rows: orders } = await pool.query(
-    `SELECT o.id, o.status, o.is_anonymous, o.category, o.last_message_preview, u.first_name
+    `SELECT o.id, o.status, o.category, o.last_message_preview
      FROM orders o
-     JOIN users u ON u.telegram_id = o.client_id
      WHERE (o.main_admin_id = $1 OR o.temp_admin_id = $1)
-       AND o.status IN ('active', 'close_requested')
-     ORDER BY CASE WHEN o.status = 'close_requested' THEN 0 ELSE 1 END, o.updated_at DESC`,
+       AND o.status IN ('active', 'close_requested', 'change_requested')
+     ORDER BY CASE WHEN o.status IN ('close_requested', 'change_requested') THEN 0 ELSE 1 END, o.updated_at DESC`,
     [staffId]
   );
 
@@ -427,11 +590,20 @@ async function sendAdminChats(chatId: number, staffId: number) {
   const kb = new InlineKeyboard();
   const lines = [`💬 Ваши активные чаты (${orders.length}):`];
   for (const o of orders) {
-    const label = o.is_anonymous ? `Аноним #${o.id}` : `${o.first_name ?? "Клиент"} #${o.id}`;
     const cat = o.category === "tarot" ? "Таро" : "Общение";
-    lines.push(`• ${label} (${cat})${o.status === "close_requested" ? " — 🟠 просит закрыть" : ""}`);
+    const flag =
+      o.status === "close_requested"
+        ? " — 🟠 просит закрыть"
+        : o.status === "change_requested"
+        ? " — 🔄 просит поменять админа"
+        : "";
+    lines.push(`• Аноним #${o.id} (${cat})${flag}`);
     if (o.last_message_preview) lines.push(`  «${o.last_message_preview}»`);
-    kb.text(`✅ Закрыть #${o.id}`, `admin_close:${o.id}`).text(`🔄 В созыв #${o.id}`, `return_order:${o.id}`).row();
+    if (o.status === "change_requested") {
+      kb.text(`🔄 Одобрить смену #${o.id}`, `admin_approve_change:${o.id}`).text(`Оставить #${o.id}`, `admin_keep:${o.id}`).row();
+    } else {
+      kb.text(`✅ Закрыть #${o.id}`, `admin_close:${o.id}`).text(`🔄 В созыв #${o.id}`, `return_order:${o.id}`).row();
+    }
   }
   await bot.api.sendMessage(chatId, lines.join("\n"), { reply_markup: kb });
 }
@@ -439,7 +611,7 @@ async function sendAdminChats(chatId: number, staffId: number) {
 async function sendStaffStatus(chatId: number, staffId: number) {
   const { rows } = await pool.query(
     `SELECT a.*,
-       (SELECT COUNT(*)::int FROM orders o WHERE o.status IN ('active', 'close_requested') AND (o.main_admin_id = a.telegram_id OR o.temp_admin_id = a.telegram_id)) AS load,
+       (SELECT COUNT(*)::int FROM orders o WHERE o.status IN ('active', 'close_requested', 'change_requested') AND (o.main_admin_id = a.telegram_id OR o.temp_admin_id = a.telegram_id)) AS load,
        (SELECT ROUND(AVG(r.stars)::numeric, 1) FROM order_ratings r WHERE r.admin_id = a.telegram_id AND r.admin_role = 'main') AS rating,
        EXISTS (SELECT 1 FROM admin_vacations v WHERE v.admin_id = a.telegram_id AND v.vacation_date = CURRENT_DATE AND v.status = 'approved') AS on_vac
      FROM admins a WHERE a.telegram_id = $1`,
@@ -470,7 +642,7 @@ async function sendOwnerStats(chatId: number) {
      FROM orders WHERE created_at::date = CURRENT_DATE`
   );
   const { rows: active } = await pool.query(
-    `SELECT COUNT(*)::int AS cnt FROM orders WHERE status IN ('active', 'close_requested')`
+    `SELECT COUNT(*)::int AS cnt FROM orders WHERE status IN ('active', 'close_requested', 'change_requested')`
   );
   const { rows: queued } = await pool.query(
     `SELECT COUNT(*)::int AS cnt FROM orders WHERE status IN ('calling', 'queued')`
@@ -496,26 +668,41 @@ async function sendPetCard(chatId: number, staffId: number) {
   await pool.query("INSERT INTO pets (owner_telegram_id) VALUES ($1) ON CONFLICT DO NOTHING", [staffId]);
   const { rows } = await pool.query("SELECT * FROM pets WHERE owner_telegram_id = $1", [staffId]);
   const p = rows[0];
-  const stageMap: Record<string, string> = { drop: "Капля", blot: "Клякса", stroke: "Мазок", smile: "Смайл" };
+  const { rows: mRows } = await pool.query<{ cnt: number }>(
+    "SELECT COUNT(*)::int AS cnt FROM pet_members WHERE pet_id = $1",
+    [p.id]
+  );
   const kb = new InlineKeyboard()
-    .text("🎨 Краска", `pet_care:${p.id}:paint`)
-    .text("🌙 Спать", `pet_care:${p.id}:sleep`)
-    .text("⚽ Играть", `pet_care:${p.id}:play`)
+    .text("🍩 Покормить (✦2)", `pet_care:${p.id}:food`)
+    .text("🎾 Поиграть (беспл.)", `pet_care:${p.id}:play`)
     .row()
-    .text("🔗 Пригласить клиента (2 ч)", `pet_invite:${p.id}`);
+    .text("🌙 Уложить (беспл.)", `pet_care:${p.id}:sleep`)
+    .text("🫧 Помыть (✦1)", `pet_care:${p.id}:clean`)
+    .row()
+    .text("🔑 Создать одноразовый код (2 ч)", `pet_invite:${p.id}`);
 
+  const xpMax = Math.max(100, Number(p.level || 1) * 100);
   await bot.api.sendMessage(
     chatId,
-    `💧 Питомец: ${stageMap[p.stage] ?? "Капля"} (рост: ${Math.min(100, Number(p.xp))}/100)\n🎨 Краска: ${p.paint}% · 🌙 Сон: ${p.sleep}% · 😊 Настроение: ${p.mood}%`,
+    `🔥 ${p.name || "Опорыш"} · ур. ${p.level || 1} (XP ${p.xp}/${xpMax}) · ✦ ${p.sparks ?? 18}\n🍩 Еда: ${p.food ?? 80}% · 🌙 Сон: ${p.sleep}% · 🎾 Радость: ${p.mood}% · 🫧 Чистота: ${p.clean ?? 80}%\n👥 Растят вместе: ${1 + Number(mRows[0]?.cnt ?? 0)} из 4`,
     { reply_markup: kb }
   );
 }
 
+// /chats работает и для ПЗ (переключение между его админами), и для админа/владельца!
 bot.command("chats", async (ctx) => {
   if (ctx.chat.type !== "private" || !ctx.from) return;
   const { isOwner, isAdmin } = await isStaff(ctx.from.id);
-  if (!isOwner && !isAdmin) return;
-  await sendAdminChats(ctx.chat.id, ctx.from.id);
+  if (isOwner || isAdmin) {
+    await sendAdminChats(ctx.chat.id, ctx.from.id);
+  }
+  const { rows: clientOrders } = await pool.query(
+    "SELECT 1 FROM orders WHERE client_id = $1 AND status IN ('active', 'close_requested', 'change_requested', 'calling', 'queued') LIMIT 1",
+    [ctx.from.id]
+  );
+  if (clientOrders[0] || (!isOwner && !isAdmin)) {
+    await sendClientDialogsList(ctx.chat.id, ctx.from.id);
+  }
 });
 
 bot.command("status", async (ctx) => {
@@ -572,6 +759,10 @@ bot.command("addadmin", async (ctx) => {
   }
   const settings = await ensureSettings();
   await pool.query(
+    `INSERT INTO users (telegram_id, first_name) VALUES ($1, $2) ON CONFLICT (telegram_id) DO NOTHING`,
+    [telegramId, displayName]
+  );
+  await pool.query(
     `INSERT INTO admins (telegram_id, display_name, tag, category, max_clients, is_active)
      VALUES ($1, $2, $3, $4, $5, TRUE)
      ON CONFLICT (telegram_id) DO UPDATE
@@ -583,6 +774,9 @@ bot.command("addadmin", async (ctx) => {
   await ctx.reply(`✅ Админ ${displayName} (${tag}, ${category === "tarot" ? "Таро" : "Общение"}) добавлен!`);
 });
 
+// /close:
+// - В теме группы (от админа/владельца) -> мгновенно закрывает заказ
+// - В личке (от ПЗ) -> предлагает выбрать: «✅ Закрыть диалог» или «🔄 Поменять админа» (с выбором нужного диалога, если их несколько!)
 bot.command("close", async (ctx) => {
   if (!ctx.from) return;
 
@@ -590,7 +784,7 @@ bot.command("close", async (ctx) => {
     const { isOwner, isAdmin } = await isStaff(ctx.from.id);
     if (!isOwner && !isAdmin) return;
     const { rows } = await pool.query(
-      `SELECT id FROM orders WHERE group_chat_id = $1 AND topic_id = $2 AND status IN ('active', 'close_requested') ORDER BY id DESC LIMIT 1`,
+      `SELECT id FROM orders WHERE group_chat_id = $1 AND topic_id = $2 AND status IN ('active', 'close_requested', 'change_requested') ORDER BY id DESC LIMIT 1`,
       [ctx.chat.id, ctx.message.message_thread_id]
     );
     if (!rows[0]) {
@@ -602,43 +796,43 @@ bot.command("close", async (ctx) => {
   }
 
   if (ctx.chat.type !== "private") return;
-  const { rows } = await pool.query(
-    `SELECT * FROM orders WHERE client_id = $1 AND status IN ('active', 'close_requested') LIMIT 1`,
-    [ctx.from.id]
+
+  const { rows: uRows } = await pool.query("SELECT active_order_id FROM users WHERE telegram_id = $1", [ctx.from.id]);
+  const activeOrderId = uRows[0]?.active_order_id ? Number(uRows[0].active_order_id) : null;
+
+  const { rows: activeOrders } = await pool.query(
+    `SELECT o.id, o.category, o.status,
+            COALESCE(atemp.display_name, am.display_name, 'Админ') AS admin_name
+     FROM orders o
+     LEFT JOIN admins am ON am.telegram_id = o.main_admin_id
+     LEFT JOIN admins atemp ON atemp.telegram_id = o.temp_admin_id
+     WHERE o.client_id = $1 AND o.status IN ('active', 'close_requested', 'change_requested')
+     ORDER BY CASE WHEN o.id = $2 THEN 0 ELSE 1 END, o.updated_at DESC`,
+    [ctx.from.id, activeOrderId ?? 0]
   );
-  const order = rows[0];
-  if (!order) {
+
+  if (activeOrders.length === 0) {
     await sendOperatorMessage(bot, ctx.from.id, "У вас сейчас нет активного диалога.");
     return;
   }
 
-  await pool.query(`UPDATE orders SET status = 'close_requested', close_requested_at = NOW() WHERE id = $1`, [order.id]);
-
-  const adminId = Number(order.temp_admin_id ?? order.main_admin_id);
+  const target = activeOrders[0];
   const kb = new InlineKeyboard()
-    .text("✅ Закрыть", `admin_close:${order.id}`)
-    .text("Оставить", `admin_keep:${order.id}`);
+    .text("✅ Закрыть диалог", `client_req_close:${target.id}`)
+    .text("🔄 Поменять админа", `client_req_change:${target.id}`);
 
-  if (adminId) {
-    await bot.api
-      .sendMessage(adminId, `Клиент по заказу #${order.id} просит закрыть диалог.`, { reply_markup: kb })
-      .catch(() => {});
-  }
-  if (order.group_chat_id && order.topic_id) {
-    await bot.api
-      .sendMessage(Number(order.group_chat_id), `🟠 Клиент просит закрыть диалог #${order.id}.`, {
-        message_thread_id: Number(order.topic_id),
-        reply_markup: kb,
-      })
-      .catch(() => {});
+  if (activeOrders.length > 1) {
+    for (const other of activeOrders.slice(1)) {
+      kb.row().text(`💬 Выбрать диалог с ${other.admin_name}`, `close_pick:${other.id}`);
+    }
   }
 
   await sendOperatorMessage(
     bot,
     ctx.from.id,
-    "Запрос на завершение отправлен вашему собеседнику. Как только он подтвердит, обращение закроется."
+    `Текущий диалог: ${target.admin_name} (${target.category === "tarot" ? "Таро" : "Общение"}).\nЧто вы хотите сделать? Заявка уйдёт вашему текущему админу на подтверждение:`,
+    { reply_markup: kb }
   );
-  await emitEvent("order.close_requested", "admin", { orderId: order.id }, adminId);
 });
 
 bot.command("return", async (ctx) => {
@@ -646,7 +840,7 @@ bot.command("return", async (ctx) => {
   const { isOwner, isAdmin } = await isStaff(ctx.from.id);
   if (!isOwner && !isAdmin) return;
   const { rows } = await pool.query(
-    `SELECT id FROM orders WHERE group_chat_id = $1 AND topic_id = $2 AND status IN ('active', 'close_requested') ORDER BY id DESC LIMIT 1`,
+    `SELECT id FROM orders WHERE group_chat_id = $1 AND topic_id = $2 AND status IN ('active', 'close_requested', 'change_requested') ORDER BY id DESC LIMIT 1`,
     [ctx.chat.id, ctx.message.message_thread_id]
   );
   if (!rows[0]) return;
@@ -656,10 +850,7 @@ bot.command("return", async (ctx) => {
 bot.command("greeting", async (ctx) => {
   if (ctx.chat.type !== "private" || !ctx.from) return;
   const { isOwner, isAdmin } = await isStaff(ctx.from.id);
-  if (!isOwner && !isAdmin) {
-    await ctx.reply("Команда доступна только команде.");
-    return;
-  }
+  if (!isOwner && !isAdmin) return;
 
   const arg = ctx.match?.trim();
   let targetAdminId: number = ctx.from.id;
@@ -683,10 +874,7 @@ bot.command("greeting", async (ctx) => {
 bot.command("bye", async (ctx) => {
   if (ctx.chat.type !== "private" || !ctx.from) return;
   const { isOwner } = await isStaff(ctx.from.id);
-  if (!isOwner) {
-    await ctx.reply("Команда доступна только владельцу.");
-    return;
-  }
+  if (!isOwner) return;
   pendingCapture.set(ctx.from.id, { mode: "bye" });
   await ctx.reply("Отправьте пост прощания от Weriti. Используйте {admin_name} для подстановки имени админа.");
 });
@@ -699,7 +887,6 @@ bot.command("post", async (ctx) => {
   await ctx.reply("Отправьте сообщение, которое нужно опубликовать и закрепить в канале проекта.");
 });
 
-// /cast берёт скорость (до 30/сек) и закрепление из настроек мини-приложения (раздел 18 ТЗ)
 bot.command("cast", async (ctx) => {
   if (ctx.chat.type !== "private" || !ctx.from) return;
   const { isOwner } = await isStaff(ctx.from.id);
@@ -794,25 +981,211 @@ bot.command(["ban", "unban"], async (ctx) => {
   await ctx.reply(isBan ? "🚫 Клиент заблокирован." : "✅ Клиент разблокирован.");
 });
 
+// Callback-кнопки
 bot.on("callback_query:data", async (ctx) => {
   const data = ctx.callbackQuery.data;
   const from = ctx.from;
 
-  if (data === "toggle:anon") {
-    await upsertUser(from);
-    await pool.query("UPDATE users SET anonymous_mode = NOT anonymous_mode WHERE telegram_id = $1", [from.id]);
-    const kb = await buildClientStartKeyboard(from.id);
-    await ctx.editMessageReplyMarkup({ reply_markup: kb }).catch(() => {});
-    await ctx.answerCallbackQuery("Режим анонимности обновлён");
+  // Кастомные текстовые кнопки из главного приветствия владельца
+  if (data.startsWith("wbtn:")) {
+    const btnId = data.slice(5);
+    const settings = await ensureSettings();
+    const btns: WelcomeButton[] = Array.isArray(settings.welcome_buttons) ? settings.welcome_buttons : [];
+    const found = btns.find((b, i) => String(b.id || i) === btnId);
+    await ctx.answerCallbackQuery();
+    if (found?.value) {
+      await ctx.reply(found.value).catch(() => {});
+    }
     return;
   }
 
+  // Показать диалоги ПЗ
+  if (data === "client:chats") {
+    await ctx.answerCallbackQuery();
+    await sendClientDialogsList(from.id, from.id);
+    return;
+  }
+
+  // Переключить активный диалог ПЗ (мульти-админы!)
+  if (data.startsWith("switch_order:")) {
+    const orderId = Number(data.split(":")[1]);
+    const { rows } = await pool.query(
+      `SELECT o.id, COALESCE(atemp.display_name, am.display_name, 'Собеседник') AS admin_name
+       FROM orders o
+       LEFT JOIN admins am ON am.telegram_id = o.main_admin_id
+       LEFT JOIN admins atemp ON atemp.telegram_id = o.temp_admin_id
+       WHERE o.id = $1 AND o.client_id = $2
+         AND o.status IN ('active', 'close_requested', 'change_requested', 'calling', 'queued')`,
+      [orderId, from.id]
+    );
+    if (!rows[0]) {
+      await ctx.answerCallbackQuery({ text: "Этот диалог уже закрыт", show_alert: true });
+      return;
+    }
+    await setClientActiveOrder(from.id, orderId);
+    await ctx.answerCallbackQuery(`Чат переключён на ${rows[0].admin_name}`);
+    await sendOperatorMessage(
+      bot,
+      from.id,
+      `Активный чат переключён на ${rows[0].admin_name}. Пишите сюда — остальные ваши диалоги тоже остаются открытыми.`
+    );
+    await emitEvent("order.updated", "client", { activeOrderId: orderId }, from.id);
+    return;
+  }
+
+  // Выбор диалога в /close
+  if (data.startsWith("close_pick:")) {
+    const orderId = Number(data.split(":")[1]);
+    const { rows } = await pool.query(
+      `SELECT o.id, o.category, COALESCE(atemp.display_name, am.display_name, 'Админ') AS admin_name
+       FROM orders o
+       LEFT JOIN admins am ON am.telegram_id = o.main_admin_id
+       LEFT JOIN admins atemp ON atemp.telegram_id = o.temp_admin_id
+       WHERE o.id = $1 AND o.client_id = $2 AND o.status IN ('active', 'close_requested', 'change_requested')`,
+      [orderId, from.id]
+    );
+    if (!rows[0]) return ctx.answerCallbackQuery("Диалог не найден");
+    const kb = new InlineKeyboard()
+      .text("✅ Закрыть диалог", `client_req_close:${orderId}`)
+      .text("🔄 Поменять админа", `client_req_change:${orderId}`);
+    await ctx.answerCallbackQuery();
+    await ctx.editMessageText(
+      `Выбран диалог: ${rows[0].admin_name} (${rows[0].category === "tarot" ? "Таро" : "Общение"}).\nЧто вы хотите сделать?`,
+      { reply_markup: kb }
+    ).catch(() => {});
+    return;
+  }
+
+  // ПЗ нажал «Закрыть диалог» в /close
+  if (data.startsWith("client_req_close:")) {
+    const orderId = Number(data.split(":")[1]);
+    const { rows } = await pool.query(
+      "SELECT * FROM orders WHERE id = $1 AND client_id = $2 AND status IN ('active', 'close_requested', 'change_requested')",
+      [orderId, from.id]
+    );
+    const order = rows[0];
+    if (!order) return ctx.answerCallbackQuery("Диалог уже закрыт");
+
+    await pool.query("UPDATE orders SET status = 'close_requested', close_requested_at = NOW() WHERE id = $1", [orderId]);
+    const adminId = Number(order.temp_admin_id ?? order.main_admin_id);
+    const kb = new InlineKeyboard()
+      .text("✅ Одобрить закрытие", `admin_close:${orderId}`)
+      .text("Оставить", `admin_keep:${orderId}`);
+
+    if (adminId) {
+      await bot.api.sendMessage(adminId, `🟠 Клиент по заказу #${orderId} просит закрыть диалог.`, { reply_markup: kb }).catch(() => {});
+    }
+    if (order.group_chat_id && order.topic_id) {
+      await bot.api
+        .sendMessage(Number(order.group_chat_id), `🟠 Клиент просит закрыть диалог #${orderId}.`, {
+          message_thread_id: Number(order.topic_id),
+          reply_markup: kb,
+        })
+        .catch(() => {});
+    }
+
+    await ctx.answerCallbackQuery("Запрос на закрытие отправлен админу");
+    await ctx.editMessageText("Запрос на закрытие диалога отправлен вашему текущему админу.").catch(() => {});
+    await emitEvent("order.close_requested", "admin", { orderId }, adminId);
+    return;
+  }
+
+  // ПЗ нажал «Поменять админа» в /close
+  if (data.startsWith("client_req_change:")) {
+    const orderId = Number(data.split(":")[1]);
+    const { rows } = await pool.query(
+      "SELECT * FROM orders WHERE id = $1 AND client_id = $2 AND status IN ('active', 'close_requested', 'change_requested')",
+      [orderId, from.id]
+    );
+    const order = rows[0];
+    if (!order) return ctx.answerCallbackQuery("Диалог уже закрыт");
+
+    await pool.query("UPDATE orders SET status = 'change_requested', change_requested_at = NOW() WHERE id = $1", [orderId]);
+    const adminId = Number(order.temp_admin_id ?? order.main_admin_id);
+    const kb = new InlineKeyboard()
+      .text("✅ Одобрить смену админа", `admin_approve_change:${orderId}`)
+      .text("Оставить", `admin_keep:${orderId}`);
+
+    if (adminId) {
+      await bot.api
+        .sendMessage(adminId, `🔄 Клиент по заказу #${orderId} просит поменять админа. Одобрите заявку, чтобы заказ ушёл новому админу.`, {
+          reply_markup: kb,
+        })
+        .catch(() => {});
+    }
+    if (order.group_chat_id && order.topic_id) {
+      await bot.api
+        .sendMessage(Number(order.group_chat_id), `🔄 Клиент по заказу #${orderId} просит поменять админа.`, {
+          message_thread_id: Number(order.topic_id),
+          reply_markup: kb,
+        })
+        .catch(() => {});
+    }
+
+    await ctx.answerCallbackQuery("Заявка на смену админа отправлена");
+    await ctx.editMessageText("Заявка на смену админа отправлена вашему текущему админу. Как только он одобрит, мы подключим нового.").catch(() => {});
+    await emitEvent("order.close_requested", "admin", { orderId, kind: "change" }, adminId);
+    return;
+  }
+
+  // Админ одобрил смену админа
+  if (data.startsWith("admin_approve_change:")) {
+    const orderId = Number(data.split(":")[1]);
+    const { isOwner, isAdmin } = await isStaff(from.id);
+    if (!isOwner && !isAdmin) return ctx.answerCallbackQuery({ text: "Только для админов", show_alert: true });
+    await approveAdminChange(bot, orderId, from.id);
+    await ctx.answerCallbackQuery("Смена админа одобрена");
+    if (ctx.chat?.type === "private") {
+      await ctx.editMessageText(`🔄 Смена админа по заказу #${orderId} одобрена.`).catch(() => {});
+    }
+    return;
+  }
+
+  // Позвать админа / Позвать таро:
+  // Если режим choose -> показываем кнопки с ТЕГАМИ конкретных админов!
+  // Если режим all -> сразу созываем смену!
   if (data === "order:chat" || data === "order:tarot") {
     await upsertUser(from);
     const category = data === "order:tarot" ? "tarot" : "chat";
+    const settings = await ensureSettings();
+
+    if (settings.call_mode === "choose") {
+      await ctx.answerCallbackQuery();
+      await sendAdminTagPicker(bot, from.id, category);
+      return;
+    }
+
     try {
       await createOrderFlow(bot, { clientId: from.id, category });
       await ctx.answerCallbackQuery("Заказ создан");
+    } catch (e: any) {
+      await ctx.answerCallbackQuery({ text: e?.message ?? "Ошибка создания заказа", show_alert: true });
+    }
+    return;
+  }
+
+  // ПЗ выбрал конкретного админа по тегу (в режиме choose или после смены админа)
+  if (data.startsWith("order_pick:")) {
+    await upsertUser(from);
+    const [, rawCat, adminIdStr] = data.split(":");
+    const category = rawCat === "tarot" ? "tarot" : "chat";
+    const requestedAdminId = Number(adminIdStr);
+    try {
+      await createOrderFlow(bot, { clientId: from.id, category, requestedAdminId, isDirect: false });
+      await ctx.answerCallbackQuery("Вызов отправлен выбранному админу");
+    } catch (e: any) {
+      await ctx.answerCallbackQuery({ text: e?.message ?? "Ошибка создания заказа", show_alert: true });
+    }
+    return;
+  }
+
+  // ПЗ выбрал «Любой свободный админ»
+  if (data.startsWith("order_any:")) {
+    await upsertUser(from);
+    const category = data.split(":")[1] === "tarot" ? "tarot" : "chat";
+    try {
+      await createOrderFlow(bot, { clientId: from.id, category });
+      await ctx.answerCallbackQuery("Заказ отправлен смене");
     } catch (e: any) {
       await ctx.answerCallbackQuery({ text: e?.message ?? "Ошибка создания заказа", show_alert: true });
     }
@@ -835,10 +1208,7 @@ bot.on("callback_query:data", async (ctx) => {
   if (data.startsWith("return_order:")) {
     const orderId = Number(data.split(":")[1]);
     const { isOwner, isAdmin } = await isStaff(from.id);
-    if (!isOwner && !isAdmin) {
-      await ctx.answerCallbackQuery({ text: "Только для админов", show_alert: true });
-      return;
-    }
+    if (!isOwner && !isAdmin) return ctx.answerCallbackQuery({ text: "Только для админов", show_alert: true });
     const res = await returnOrderToCall(bot, orderId, from.id);
     await ctx.answerCallbackQuery(res.message);
     return;
@@ -847,10 +1217,7 @@ bot.on("callback_query:data", async (ctx) => {
   if (data.startsWith("admin_close:")) {
     const orderId = Number(data.split(":")[1]);
     const { isOwner, isAdmin } = await isStaff(from.id);
-    if (!isOwner && !isAdmin) {
-      await ctx.answerCallbackQuery({ text: "Только для админов", show_alert: true });
-      return;
-    }
+    if (!isOwner && !isAdmin) return ctx.answerCallbackQuery({ text: "Только для админов", show_alert: true });
     await closeOrder(bot, orderId, from.id);
     await ctx.answerCallbackQuery("Диалог закрыт");
     if (ctx.chat?.type === "private") {
@@ -861,13 +1228,17 @@ bot.on("callback_query:data", async (ctx) => {
 
   if (data.startsWith("admin_keep:")) {
     const orderId = Number(data.split(":")[1]);
-    await pool.query(`UPDATE orders SET status = 'active' WHERE id = $1 AND status = 'close_requested'`, [orderId]);
+    await pool.query(
+      `UPDATE orders SET status = 'active' WHERE id = $1 AND status IN ('close_requested', 'change_requested')`,
+      [orderId]
+    );
     await ctx.answerCallbackQuery("Диалог оставлен открытым");
     await ctx.editMessageText(`Диалог #${orderId} продолжен.`).catch(() => {});
     await emitEvent("order.updated", "all", { orderId, status: "active" });
     return;
   }
 
+  // Панель админа / владельца
   if (data === "staff:chats") {
     await ctx.answerCallbackQuery();
     await sendAdminChats(from.id, from.id);
@@ -917,7 +1288,15 @@ bot.on("callback_query:data", async (ctx) => {
     if (!isOwner) return ctx.answerCallbackQuery({ text: "Только для владельца", show_alert: true });
     pendingCapture.set(from.id, { mode: "weriti" });
     await ctx.answerCallbackQuery();
-    await bot.api.sendMessage(from.id, "Отправьте следующим сообщением премиум-эмодзи для оператора Weriti (можно просто один эмодзи) — я автоматически достану его ID.");
+    await bot.api.sendMessage(from.id, "Отправьте следующим сообщением премиум-эмодзи для оператора Weriti — я достану его ID автоматически.");
+    return;
+  }
+  if (data === "owner:wemoji") {
+    const { isOwner } = await isStaff(from.id);
+    if (!isOwner) return ctx.answerCallbackQuery({ text: "Только для владельца", show_alert: true });
+    pendingCapture.set(from.id, { mode: "wemoji" });
+    await ctx.answerCallbackQuery();
+    await bot.api.sendMessage(from.id, "Отправьте нужный премиум-эмодзи — я пришлю его ID для вставки в инлайн-кнопку приветствия.");
     return;
   }
   if (data === "owner:bye") {
@@ -948,50 +1327,85 @@ bot.on("callback_query:data", async (ctx) => {
     return;
   }
 
-  // Питомец в боте: пороги роста 0-24 / 25-49 / 50-74 / 75-100, краска +2, игра +3 (раздел 05 ТЗ)
+  // Тамагочи Опорыш в боте: Еда (✦2), Поиграть (беспл, +1✦), Уложить (беспл), Помыть (✦1)
   if (data.startsWith("pet_care:")) {
     const [, petIdStr, action] = data.split(":");
     const petId = Number(petIdStr);
     const { rows } = await pool.query("SELECT * FROM pets WHERE id = $1", [petId]);
-    if (!rows[0]) return ctx.answerCallbackQuery("Питомец не найден");
-    let { paint, sleep, mood, xp } = rows[0];
-    if (action === "paint") {
-      paint = Math.min(100, Number(paint) + 25);
-      xp = Math.min(100, Number(xp) + 2);
+    if (!rows[0]) return ctx.answerCallbackQuery("Опорыш не найден");
+
+    let food = Number(rows[0].food ?? 80);
+    let sleep = Number(rows[0].sleep ?? 80);
+    let mood = Number(rows[0].mood ?? 80);
+    let clean = Number(rows[0].clean ?? 80);
+    let sparks = Number(rows[0].sparks ?? 18);
+    let level = Number(rows[0].level ?? 1);
+    let xp = Number(rows[0].xp ?? 0);
+
+    if (action === "food") {
+      if (sparks < 2) return ctx.answerCallbackQuery({ text: "Не хватает искр (нужно ✦2). Поиграйте с Опорышем!", show_alert: true });
+      sparks -= 2;
+      food = Math.min(100, food + 25);
+      xp += 20;
+    } else if (action === "clean") {
+      if (sparks < 1) return ctx.answerCallbackQuery({ text: "Не хватает искр (нужно ✦1). Поиграйте с Опорышем!", show_alert: true });
+      sparks -= 1;
+      clean = Math.min(100, clean + 30);
+      xp += 15;
     } else if (action === "sleep") {
-      sleep = Math.min(100, Number(sleep) + 30);
+      sleep = Math.min(100, sleep + 30);
+      xp += 10;
     } else if (action === "play") {
-      mood = Math.min(100, Number(mood) + 25);
-      sleep = Math.max(0, Number(sleep) - 5);
-      xp = Math.min(100, Number(xp) + 3);
+      mood = Math.min(100, mood + 25);
+      sleep = Math.max(0, sleep - 5);
+      clean = Math.max(0, clean - 5);
+      sparks = Math.min(999, sparks + 1);
+      xp += 20;
     }
-    const stage = xp >= 75 ? "smile" : xp >= 50 ? "stroke" : xp >= 25 ? "blot" : "drop";
+
+    let xpMax = Math.max(100, level * 100);
+    while (xp >= xpMax) {
+      xp -= xpMax;
+      level += 1;
+      sparks += 3;
+      xpMax = level * 100;
+    }
+    const stage = level >= 4 ? "smile" : level === 3 ? "stroke" : level === 2 ? "blot" : "drop";
+
     await pool.query(
-      `UPDATE pets SET paint = $2, sleep = $3, mood = $4, xp = $5, stage = $6, last_decay_at = NOW() WHERE id = $1`,
-      [petId, paint, sleep, mood, xp, stage]
+      `UPDATE pets SET food = $2, paint = $2, sleep = $3, mood = $4, clean = $5, sparks = $6, level = $7, xp = $8, stage = $9, last_decay_at = NOW() WHERE id = $1`,
+      [petId, food, sleep, mood, clean, sparks, level, xp, stage]
     );
-    await emitEvent("pet.updated", "all", { petId, stage, paint, sleep, mood, xp });
-    await ctx.answerCallbackQuery("Капля довольна! 🧡");
-    const stageMap: Record<string, string> = { drop: "Капля", blot: "Клякса", stroke: "Мазок", smile: "Смайл" };
+    await emitEvent("pet.updated", "all", { petId });
+    await ctx.answerCallbackQuery("Опорыш доволен! 🔥");
+    const { rows: mRows } = await pool.query<{ cnt: number }>("SELECT COUNT(*)::int AS cnt FROM pet_members WHERE pet_id = $1", [petId]);
     await ctx
       .editMessageText(
-        `💧 Питомец: ${stageMap[stage]} (рост: ${xp}/100)\n🎨 Краска: ${paint}% · 🌙 Сон: ${sleep}% · 😊 Настроение: ${mood}%`,
+        `🔥 ${rows[0].name || "Опорыш"} · ур. ${level} (XP ${xp}/${xpMax}) · ✦ ${sparks}\n🍩 Еда: ${food}% · 🌙 Сон: ${sleep}% · 🎾 Радость: ${mood}% · 🫧 Чистота: ${clean}%\n👥 Растят вместе: ${1 + Number(mRows[0]?.cnt ?? 0)} из 4`,
         { reply_markup: ctx.callbackQuery.message?.reply_markup }
       )
       .catch(() => {});
     return;
   }
 
+  // Создать одноразовый код на 2 часа (новый отменяет старый!)
   if (data.startsWith("pet_invite:")) {
     const petId = Number(data.split(":")[1]);
-    const token = crypto.randomBytes(6).toString("hex");
+    await pool.query(
+      "UPDATE pet_invites SET revoked_at = NOW() WHERE pet_id = $1 AND used_at IS NULL AND revoked_at IS NULL",
+      [petId]
+    );
+    const code = `OPR-${crypto.randomBytes(2).toString("hex").toUpperCase()}`;
     await pool.query(
       `INSERT INTO pet_invites (pet_id, token, expires_at) VALUES ($1, $2, NOW() + INTERVAL '2 hours')`,
-      [petId, token]
+      [petId, code]
     );
-    const link = `https://t.me/${config.botUsername}?startapp=pet_${token}`;
-    await ctx.answerCallbackQuery("Ссылка создана!");
-    await bot.api.sendMessage(from.id, `🔗 Ссылка-приглашение к вашей Капле (действует 2 часа):\n${link}`);
+    await ctx.answerCallbackQuery("Одноразовый код создан!");
+    await bot.api.sendMessage(
+      from.id,
+      `🔑 Одноразовый код для совместного Опорыша (действует 2 часа, предыдущий отменён):\n\`${code}\`\n\nОтправьте этот код ПЗ — он введёт его во вкладке «Опорыш» мини-приложения или командой \`/joinpet ${code}\`.`,
+      { parse_mode: "Markdown" }
+    );
     return;
   }
 
@@ -1055,6 +1469,19 @@ bot.on("message", async (ctx) => {
       const settings = await ensureSettings();
       const storageId = Number(settings.storage_channel_id ?? config.storageChannelId);
 
+      if (capture.mode === "wemoji") {
+        const customEnt = (ctx.message.entities ?? []).find((e) => e.type === "custom_emoji") as any;
+        if (customEnt) {
+          await ctx.reply(
+            `✅ ID вашего премиум-эмодзи (нажмите чтобы скопировать и вставьте в конструктор кнопок приветствия):\n\`${customEnt.custom_emoji_id}\``,
+            { parse_mode: "Markdown" }
+          );
+        } else {
+          await ctx.reply("Это обычный эмодзи. Чтобы получить Custom Emoji ID для кнопки, отправьте именно анимированный Telegram Premium эмодзи через /wemoji.");
+        }
+        return;
+      }
+
       if (capture.mode === "weriti") {
         const text = ctx.message.text ?? "";
         const entities = ctx.message.entities ?? [];
@@ -1093,11 +1520,7 @@ bot.on("message", async (ctx) => {
             [text.trim().slice(0, 8)]
           );
           await emitEvent("settings.updated", "all", { operatorEmojiFallback: text.trim().slice(0, 8) });
-          await sendOperatorMessage(
-            bot,
-            ctx.chat.id,
-            "Обычный эмодзи оператора обновлён! (Чтобы поставить премиум-эмодзи, отправьте анимированный Telegram Premium эмодзи через /weriti)."
-          );
+          await sendOperatorMessage(bot, ctx.chat.id, "Обычный эмодзи оператора обновлён!");
           return;
         }
         await ctx.reply("Не нашёл эмодзи в сообщении. Попробуйте ещё раз через /weriti.");
@@ -1197,19 +1620,29 @@ bot.on("message", async (ctx) => {
       return;
     }
 
+    // Если клиент ввёл прямо в личке одноразовый код Опорыша OPR-XXXX
+    const msgTxt = (ctx.message.text ?? "").trim();
+    if (/^OPR-[A-Z0-9]{4,8}$/i.test(msgTxt)) {
+      await upsertUser(ctx.from);
+      const res = await redeemPetCode(ctx.from.id, msgTxt);
+      await ctx.reply(res.message);
+      return;
+    }
+
+    // Отзыв после оценки
     const { rows: reviewOrders } = await pool.query(
       `SELECT id FROM orders
        WHERE client_id = $1 AND status = 'closed' AND awaiting_review = TRUE
        ORDER BY closed_at DESC LIMIT 1`,
       [ctx.from.id]
     );
-    if (reviewOrders[0] && ctx.message.text && !ctx.message.text.startsWith("/")) {
+    if (reviewOrders[0] && msgTxt && !msgTxt.startsWith("/")) {
       const orderId = Number(reviewOrders[0].id);
       const { rows: hasRating } = await pool.query("SELECT id FROM order_ratings WHERE order_id = $1 LIMIT 1", [orderId]);
       if (hasRating[0]) {
         await pool.query(`UPDATE order_ratings SET review_text = $2 WHERE order_id = $1`, [
           orderId,
-          ctx.message.text.slice(0, 1000),
+          msgTxt.slice(0, 1000),
         ]);
         await pool.query(`UPDATE orders SET awaiting_review = FALSE WHERE id = $1`, [orderId]);
         const settings = await ensureSettings();
@@ -1224,14 +1657,22 @@ bot.on("message", async (ctx) => {
       }
     }
 
+    // Маршрутизация сообщения ПЗ в выбранный активный диалог (active_order_id -> мульти-админы!)
+    const { rows: uRows } = await pool.query("SELECT active_order_id FROM users WHERE telegram_id = $1", [ctx.from.id]);
+    const preferredOrderId = uRows[0]?.active_order_id ? Number(uRows[0].active_order_id) : 0;
+
     const { rows: activeOrders } = await pool.query(
       `SELECT * FROM orders
-       WHERE client_id = $1 AND status IN ('active', 'close_requested', 'calling', 'queued')
-       ORDER BY id DESC LIMIT 1`,
-      [ctx.from.id]
+       WHERE client_id = $1 AND status IN ('active', 'close_requested', 'change_requested', 'calling', 'queued')
+       ORDER BY CASE WHEN id = $2 THEN 0 ELSE 1 END, updated_at DESC LIMIT 1`,
+      [ctx.from.id, preferredOrderId]
     );
     const order = activeOrders[0];
     if (!order || !order.group_chat_id) return;
+
+    if (preferredOrderId !== Number(order.id)) {
+      await setClientActiveOrder(ctx.from.id, Number(order.id));
+    }
 
     const preview = (ctx.message.text ?? ctx.message.caption ?? "[Медиа]").slice(0, 120);
     const settings = await ensureSettings();
@@ -1272,6 +1713,7 @@ bot.on("message", async (ctx) => {
     return;
   }
 
+  // Б) Сообщения в рабочей супергруппе
   if (ctx.chat.type === "supergroup" || ctx.chat.type === "group") {
     const msgText = ctx.message.text?.trim() ?? "";
 
@@ -1288,13 +1730,34 @@ bot.on("message", async (ctx) => {
     if (!isOwner && !isAdmin) return;
 
     const { rows: orders } = await pool.query(
-      `SELECT * FROM orders
-       WHERE group_chat_id = $1 AND topic_id = $2 AND status IN ('active', 'close_requested')
-       ORDER BY id DESC LIMIT 1`,
+      `SELECT o.*, COALESCE(atemp.display_name, am.display_name, 'Админ') AS admin_name
+       FROM orders o
+       LEFT JOIN admins am ON am.telegram_id = o.main_admin_id
+       LEFT JOIN admins atemp ON atemp.telegram_id = o.temp_admin_id
+       WHERE o.group_chat_id = $1 AND o.topic_id = $2
+         AND o.status IN ('active', 'close_requested', 'change_requested')
+       ORDER BY o.id DESC LIMIT 1`,
       [ctx.chat.id, topicId]
     );
     const order = orders[0];
     if (!order) return;
+
+    // Если у ПЗ открыто несколько диалогов и написал НЕ текущий активный админ —
+    // показываем от кого сообщение и кнопку «↩️ Ответить [Имя]» в 1 тап!
+    const { rows: cUser } = await pool.query("SELECT active_order_id FROM users WHERE telegram_id = $1", [order.client_id]);
+    const currentClientOrder = cUser[0]?.active_order_id ? Number(cUser[0].active_order_id) : null;
+    const { rows: cntOrders } = await pool.query<{ cnt: number }>(
+      "SELECT COUNT(*)::int AS cnt FROM orders WHERE client_id = $1 AND status IN ('active', 'close_requested', 'change_requested')",
+      [order.client_id]
+    );
+    const hasMultiple = Number(cntOrders[0]?.cnt ?? 0) > 1;
+
+    if (hasMultiple && currentClientOrder !== Number(order.id)) {
+      const switchKb = new InlineKeyboard().text(`↩️ Ответить ${order.admin_name}`, `switch_order:${order.id}`);
+      await bot.api
+        .sendMessage(Number(order.client_id), `💬 Сообщение от ${order.admin_name}:`, { reply_markup: switchKb })
+        .catch(() => {});
+    }
 
     await bot.api.copyMessage(Number(order.client_id), ctx.chat.id, ctx.message.message_id);
 

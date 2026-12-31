@@ -5,6 +5,7 @@ import { config } from "./config.js";
 import {
   createOrderFlow,
   closeOrder,
+  approveAdminChange,
   finalizeTopicWithRating,
   returnOrderToCall,
   setupTopicAndNotifyForOrder,
@@ -55,6 +56,8 @@ export async function startPgListener(bot: Bot) {
         await setupTopicAndNotifyForOrder(bot, Number(p.orderId), true);
       } else if (parsed.eventType === "order.close_web" && p.orderId) {
         await closeOrder(bot, Number(p.orderId), Number(p.adminId || config.ownerTelegramId));
+      } else if (parsed.eventType === "order.approve_change_web" && p.orderId) {
+        await approveAdminChange(bot, Number(p.orderId), Number(p.adminId || config.ownerTelegramId));
       } else if (parsed.eventType === "order.return_web" && p.orderId) {
         await returnOrderToCall(bot, Number(p.orderId), Number(p.adminId || config.ownerTelegramId));
       } else if (parsed.eventType === "order.rated_web" && p.clientId) {
@@ -134,7 +137,7 @@ export function startHttpServer(bot: Bot) {
 
     if (url.pathname === "/health" || url.pathname === "/") {
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, service: "opora-bot", version: "5.0.0" }));
+      res.end(JSON.stringify({ ok: true, service: "opora-bot", version: "6.0.0" }));
       return;
     }
 
@@ -209,6 +212,13 @@ export function startHttpServer(bot: Bot) {
 
         if (url.pathname === "/internal/close") {
           await closeOrder(bot, Number(body.orderId), Number(body.adminId));
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+
+        if (url.pathname === "/internal/approve-change") {
+          await approveAdminChange(bot, Number(body.orderId), Number(body.adminId));
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ ok: true }));
           return;

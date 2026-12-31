@@ -38,7 +38,7 @@ export async function sendOperatorMessage(
   bot: Bot,
   chatId: number,
   bodyText: string,
-  extra?: { reply_markup?: InlineKeyboard }
+  extra?: { reply_markup?: any }
 ) {
   const settings = await ensureSettings();
   const msg = buildOperatorMessage(bodyText, settings);
@@ -117,7 +117,7 @@ export async function sendConnectedFlow(bot: Bot, clientId: number, adminId: num
   await sendAdminGreeting(bot, clientId, adminId);
   const connectedText =
     settings.weriti_connected_text ||
-    "Приятного общения! Если захотите закрыть обращение, отправьте команду /close.";
+    "Приятного общения! Если захотите закрыть диалог или поменять админа, отправьте команду /close.";
   await sendOperatorMessage(bot, clientId, connectedText);
 }
 
@@ -175,13 +175,16 @@ export async function pickWorkGroup(category: "chat" | "tarot"): Promise<number 
   return rows[0] ? Number(rows[0].chat_id) : null;
 }
 
-export async function getFreeAdmins(category: "chat" | "tarot", excludeAdminIds: number[] = []) {
+export async function getAvailableAdminsForChoice(
+  category: "chat" | "tarot",
+  excludeAdminIds: number[] = []
+) {
   const { rows } = await pool.query(
     `
     SELECT a.telegram_id, a.display_name, a.tag, a.max_clients,
            (
              SELECT COUNT(*)::int FROM orders o
-             WHERE o.status IN ('active', 'close_requested')
+             WHERE o.status IN ('active', 'close_requested', 'change_requested')
                AND (o.main_admin_id = a.telegram_id OR o.temp_admin_id = a.telegram_id)
            ) AS current_load
     FROM admins a
@@ -198,7 +201,11 @@ export async function getFreeAdmins(category: "chat" | "tarot", excludeAdminIds:
     `,
     [category, excludeAdminIds]
   );
+  return rows;
+}
 
+export async function getFreeAdmins(category: "chat" | "tarot", excludeAdminIds: number[] = []) {
+  const rows = await getAvailableAdminsForChoice(category, excludeAdminIds);
   return rows.filter((r) => Number(r.current_load) < Number(r.max_clients));
 }
 
@@ -208,7 +215,7 @@ export async function isAdminBusy(adminId: number): Promise<boolean> {
     SELECT a.max_clients,
       (
         SELECT COUNT(*)::int FROM orders o
-        WHERE o.status IN ('active', 'close_requested')
+        WHERE o.status IN ('active', 'close_requested', 'change_requested')
           AND (o.main_admin_id = a.telegram_id OR o.temp_admin_id = a.telegram_id)
       ) AS current_load,
       EXISTS (
@@ -223,6 +230,55 @@ export async function isAdminBusy(adminId: number): Promise<boolean> {
   );
   if (!rows[0]) return true;
   return Boolean(rows[0].on_vacation) || Number(rows[0].current_load) >= Number(rows[0].max_clients);
+}
+
+// Показывает ПЗ кнопки с тегами конкретных админов в режиме choose (или после смены админа)
+export async function sendAdminTagPicker(
+  bot: Bot,
+  clientId: number,
+  category: "chat" | "tarot",
+  excludeAdminIds: number[] = [],
+  customPrompt?: string
+) {
+  const admins = await getAvailableAdminsForChoice(category, excludeAdminIds);
+  if (admins.length === 0) {
+    await sendOperatorMessage(
+      bot,
+      clientId,
+      "Сейчас нет других свободных админов в этой категории. Попробуйте чуть позже или позовите общую смену."
+    );
+    return false;
+  }
+
+  const kb = new InlineKeyboard();
+  for (const a of admins) {
+    const label = `${a.tag} · ${a.display_name} (${a.current_load}/${a.max_clients})`;
+    kb.text(label, `order_pick:${category}:${a.telegram_id}`).row();
+  }
+  kb.text("🎲 Любой свободный админ", `order_any:${category}`);
+
+  const text =
+    customPrompt ||
+    `Выберите конкретного админа (${category === "tarot" ? "Таро" : "Общение"}) по тегу — созыв уйдёт именно ему:`;
+
+  await sendOperatorMessage(bot, clientId, text, { reply_markup: kb });
+  return true;
+}
+
+export async function setClientActiveOrder(clientId: number, orderId: number | null) {
+  await pool.query("UPDATE users SET active_order_id = $2 WHERE telegram_id = $1", [clientId, orderId]);
+}
+
+export async function pickNextActiveOrderForClient(clientId: number): Promise<number | null> {
+  const { rows } = await pool.query(
+    `SELECT id FROM orders
+     WHERE client_id = $1 AND status IN ('active', 'close_requested', 'change_requested', 'calling', 'queued')
+     ORDER BY updated_at DESC LIMIT 1`,
+    [clientId]
+  );
+  const nextId = rows[0] ? Number(rows[0].id) : null;
+  await setClientActiveOrder(clientId, nextId);
+  return nextId;
 }
 
 export function buildActiveTopicKeyboard(orderId: number) {
@@ -247,7 +303,7 @@ export async function setupTopicAndNotifyForOrder(bot: Bot, orderId: number, not
     );
     const order = rows[0];
     if (!order || order.topic_id || order.card_message_id) return;
-    if (!["calling", "queued", "active", "close_requested"].includes(order.status)) return;
+    if (!["calling", "queued", "active", "close_requested", "change_requested"].includes(order.status)) return;
 
     const settings = await ensureSettings();
     const category: "chat" | "tarot" = order.category === "tarot" ? "tarot" : "chat";
@@ -287,14 +343,13 @@ export async function setupTopicAndNotifyForOrder(bot: Bot, orderId: number, not
         .catch(() => {});
     }
 
-    const clientInfo = order.is_anonymous
-      ? `Аноним #${order.id}`
-      : `${order.first_name ?? "Клиент"} (ID: ${order.client_id}${order.username ? `, @${order.username}` : ""})`;
+    const clientInfo = `Аноним #${order.id}`;
 
     const cardText = [
       `📌 Заказ #${order.id}${order.is_priority ? " 🔥 (Ранний созыв)" : ""}${order.is_golden_topic ? " ⭐ (Золотая тема)" : ""}`,
       `Категория: ${category === "tarot" ? "Таро" : "Общение"}`,
       `Клиент: ${clientInfo}`,
+      order.requested_admin_id && !order.is_direct ? "Режим: Вызов конкретного админа" : "",
       order.temp_admin_id ? "Режим: Подмена (основной занят)" : order.is_direct ? "Режим: Прямое обращение к своему админу" : "",
     ]
       .filter(Boolean)
@@ -317,6 +372,8 @@ export async function setupTopicAndNotifyForOrder(bot: Bot, orderId: number, not
       [order.id, groupChatId, topicId, cardMsg.message_id]
     );
 
+    await setClientActiveOrder(Number(order.client_id), Number(order.id));
+
     const onShift = isWithinShiftHours(settings);
 
     if (notifyClient) {
@@ -328,26 +385,21 @@ export async function setupTopicAndNotifyForOrder(bot: Bot, orderId: number, not
             "Сейчас смена отдыхает. Мы получили ваше обращение и ответим, как только откроется смена."
         );
       } else {
-        const waitText = settings.weriti_wait_text || "Здравствуйте! Ожидайте, сейчас мы подберём вам админа.";
+        let waitText = settings.weriti_wait_text || "Здравствуйте! Ожидайте, сейчас мы подберём вам админа.";
+        if (order.requested_admin_id && !order.is_direct) {
+          const { rows: reqAdm } = await pool.query("SELECT display_name, tag FROM admins WHERE telegram_id = $1", [
+            order.requested_admin_id,
+          ]);
+          if (reqAdm[0]) {
+            waitText = `Здравствуйте! Зовём для вас ${reqAdm[0].display_name} (${reqAdm[0].tag}). Ожидайте подключения.`;
+          }
+        }
         await sendOperatorMessage(bot, Number(order.client_id), waitText);
       }
     }
 
     if (order.status === "active") {
       const targetAdmin = Number(order.temp_admin_id ?? order.main_admin_id);
-      if (order.temp_admin_id && order.main_admin_id) {
-        const { rows: mainRow } = await pool.query("SELECT display_name FROM admins WHERE telegram_id = $1", [
-          order.main_admin_id,
-        ]);
-        const { rows: tempRow } = await pool.query("SELECT display_name FROM admins WHERE telegram_id = $1", [
-          order.temp_admin_id,
-        ]);
-        await sendOperatorMessage(
-          bot,
-          Number(order.client_id),
-          `${mainRow[0]?.display_name ?? "Ваш админ"} сейчас занят(а), с вами на подмене ${tempRow[0]?.display_name ?? "временный админ"}. ${mainRow[0]?.display_name ?? "Основной админ"} остаётся вашим основным админом.`
-        );
-      }
       if (targetAdmin) {
         await sendConnectedFlow(bot, Number(order.client_id), targetAdmin);
       }
@@ -372,46 +424,70 @@ export async function createOrderFlow(
     clientId: number;
     category: "chat" | "tarot";
     requestedAdminId?: number | null;
+    excludedAdminId?: number | null;
     isDirect?: boolean;
     notifyClient?: boolean;
   }
 ) {
-  const { clientId, category, requestedAdminId = null, isDirect = false, notifyClient = true } = params;
+  const {
+    clientId,
+    category,
+    requestedAdminId = null,
+    excludedAdminId = null,
+    isDirect = false,
+    notifyClient = true,
+  } = params;
 
   const { rows: userRows } = await pool.query("SELECT * FROM users WHERE telegram_id = $1", [clientId]);
   const user = userRows[0];
   if (!user) throw new Error("Пользователь не найден");
   if (user.is_banned) throw new Error("Вы заблокированы и не можете создавать заказы.");
 
-  const { rows: existing } = await pool.query(
-    `SELECT * FROM orders WHERE client_id = $1 AND status IN ('queued', 'calling', 'active', 'close_requested') LIMIT 1`,
-    [clientId]
-  );
-  if (existing[0]) {
-    if (notifyClient) {
-      await sendOperatorMessage(
-        bot,
-        clientId,
-        "У вас уже есть активный диалог — просто пишите сюда, сообщения сразу уходят собеседнику."
-      );
+  // Мульти-админы: разрешаем ПЗ иметь СРАЗУ НЕСКОЛЬКО активных диалогов с РАЗНЫМИ админами!
+  // Блокируем только дубликат с тем же самым конкретным админом (переключаем активный чат на него).
+  if (requestedAdminId) {
+    const { rows: sameAdminOrder } = await pool.query(
+      `SELECT o.*, a.display_name AS admin_name
+       FROM orders o
+       LEFT JOIN admins a ON a.telegram_id = COALESCE(o.temp_admin_id, o.main_admin_id, o.requested_admin_id)
+       WHERE o.client_id = $1
+         AND o.status IN ('queued', 'calling', 'active', 'close_requested', 'change_requested')
+         AND ($2 IN (o.main_admin_id, o.temp_admin_id, o.requested_admin_id))
+       ORDER BY o.id DESC LIMIT 1`,
+      [clientId, requestedAdminId]
+    );
+    if (sameAdminOrder[0]) {
+      await setClientActiveOrder(clientId, Number(sameAdminOrder[0].id));
+      if (notifyClient) {
+        await sendOperatorMessage(
+          bot,
+          clientId,
+          `У вас уже открыт диалог с ${sameAdminOrder[0].admin_name || "этим админом"} — переключил активный чат на него. Просто пишите сюда!`
+        );
+      }
+      await emitEvent("order.updated", "client", { orderId: sameAdminOrder[0].id, activeOrderId: sameAdminOrder[0].id }, clientId);
+      return sameAdminOrder[0];
     }
-    return existing[0];
+  } else {
+    // Если ПЗ уже ищет случайного админа той же категории (ещё не взятый заказ) — не плодим дубликаты
+    const { rows: pendingSameCat } = await pool.query(
+      `SELECT * FROM orders
+       WHERE client_id = $1 AND category = $2 AND status IN ('queued', 'calling') AND requested_admin_id IS NULL
+       ORDER BY id DESC LIMIT 1`,
+      [clientId, category]
+    );
+    if (pendingSameCat[0]) {
+      await setClientActiveOrder(clientId, Number(pendingSameCat[0].id));
+      if (notifyClient) {
+        await sendOperatorMessage(bot, clientId, "Мы уже зовём для вас свободного админа — совсем скоро подключится.");
+      }
+      return pendingSameCat[0];
+    }
   }
 
   const bestStreak = await getClientBestStreak(clientId);
   const isPriority = bestStreak >= 3;
   const isGolden = bestStreak >= 30;
-  const isAnonymous = Boolean(user.anonymous_mode);
-
-  const { rows: mainRows } = await pool.query(
-    `SELECT ca.admin_id, a.display_name, a.tag, a.category
-     FROM client_admins ca
-     JOIN admins a ON a.telegram_id = ca.admin_id AND a.is_active = TRUE
-     WHERE ca.client_id = $1 AND ca.role = 'main' AND ca.active = TRUE
-     LIMIT 1`,
-    [clientId]
-  );
-  const pinnedMain = mainRows[0] ?? null;
 
   const groupChatId = await pickWorkGroup(category);
   if (!groupChatId) {
@@ -419,7 +495,6 @@ export async function createOrderFlow(
   }
 
   let assignedMainId: number | null = null;
-  let assignedTempId: number | null = null;
   let initialStatus: "calling" | "active" = "calling";
 
   if (isDirect && requestedAdminId) {
@@ -431,41 +506,26 @@ export async function createOrderFlow(
       assignedMainId = Number(targetRows[0].telegram_id);
       initialStatus = "active";
     }
-  } else if (pinnedMain && pinnedMain.category === category && !requestedAdminId) {
-    const busy = await isAdminBusy(Number(pinnedMain.admin_id));
-    if (!busy) {
-      assignedMainId = Number(pinnedMain.admin_id);
-      initialStatus = "active";
-    } else {
-      assignedMainId = Number(pinnedMain.admin_id);
-      const freeTemps = await getFreeAdmins(category, [assignedMainId]);
-      if (freeTemps[0]) {
-        assignedTempId = Number(freeTemps[0].telegram_id);
-        initialStatus = "active";
-        await ensureTempPin(clientId, assignedTempId);
-      }
-    }
   }
 
   const { rows: inserted } = await pool.query(
     `
     INSERT INTO orders (
       client_id, category, is_anonymous, status,
-      main_admin_id, temp_admin_id, requested_admin_id,
+      main_admin_id, requested_admin_id, excluded_admin_id,
       is_direct, is_priority, is_golden_topic, group_chat_id,
       claimed_at
     )
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+    VALUES ($1, $2, TRUE, $3, $4, $5, $6, $7, $8, $9, $10, $11)
     RETURNING *;
     `,
     [
       clientId,
       category,
-      isAnonymous,
       initialStatus,
       assignedMainId,
-      assignedTempId,
       requestedAdminId,
+      excludedAdminId,
       isDirect,
       isPriority,
       isGolden,
@@ -483,22 +543,6 @@ export async function createOrderFlow(
 }
 
 export async function ensureTempPin(clientId: number, tempAdminId: number) {
-  const { rows: activeTemps } = await pool.query(
-    `SELECT id, admin_id FROM client_admins
-     WHERE client_id = $1 AND role = 'temp' AND active = TRUE
-     ORDER BY created_at ASC`,
-    [clientId]
-  );
-
-  if (activeTemps.some((t) => Number(t.admin_id) === tempAdminId)) return;
-
-  if (activeTemps.length >= 2) {
-    await pool.query(
-      `UPDATE client_admins SET active = FALSE, deactivated_at = NOW() WHERE id = $1`,
-      [activeTemps[0].id]
-    );
-  }
-
   await pool.query(
     `INSERT INTO client_admins (client_id, admin_id, role, active)
      VALUES ($1, $2, 'temp', TRUE)
@@ -527,15 +571,26 @@ export async function sendCallPing(bot: Bot, orderId: number) {
     return;
   }
 
+  // Исключаем админов, с которыми у ПЗ уже идёт другой активный диалог, а также excluded_admin_id
+  const { rows: busyWithClient } = await pool.query(
+    `SELECT COALESCE(temp_admin_id, main_admin_id) AS aid
+     FROM orders
+     WHERE client_id = $1 AND id <> $2 AND status IN ('active', 'close_requested', 'change_requested')
+       AND COALESCE(temp_admin_id, main_admin_id) IS NOT NULL`,
+    [order.client_id, orderId]
+  );
+  const exclude: number[] = busyWithClient.map((r) => Number(r.aid));
+  if (order.main_admin_id) exclude.push(Number(order.main_admin_id));
+  if (order.excluded_admin_id) exclude.push(Number(order.excluded_admin_id));
+
   let tags: string[] = [];
-  if ((settings.call_mode === "choose" || order.requested_admin_id) && order.requested_admin_id) {
+  if (order.requested_admin_id) {
     const { rows: reqAdm } = await pool.query(
       "SELECT tag FROM admins WHERE telegram_id = $1 AND is_active = TRUE",
       [order.requested_admin_id]
     );
     if (reqAdm[0]) tags = [reqAdm[0].tag];
   } else {
-    const exclude = order.main_admin_id ? [Number(order.main_admin_id)] : [];
     const free = await getFreeAdmins(order.category, exclude);
     tags = free.map((a) => a.tag);
   }
@@ -547,7 +602,7 @@ export async function sendCallPing(bot: Bot, orderId: number) {
 
   const pingText =
     tags.length > 0
-      ? `🔔 Созыв ${nextCall}/${settings.call_count} (интервал ${intervalLabel}) · Заказ #${order.id} (${order.category === "tarot" ? "Таро" : "Общение"})\n${tags.join(" ")}`
+      ? `🔔 Созыв ${nextCall}/${settings.call_count} (интервал ${intervalLabel}) · Заказ #${order.id} (${order.category === "tarot" ? "Таро" : "Общение"})${order.requested_admin_id ? " · По выбору ПЗ" : ""}\n${tags.join(" ")}`
       : `🔔 Созыв ${nextCall}/${settings.call_count} · Заказ #${order.id} (${order.category === "tarot" ? "Таро" : "Общение"}) — свободных админов нет, но владелец или любой свободный может взять.`;
 
   const kb = new InlineKeyboard().text("✋ Взять заказ", `claim_order:${order.id}`);
@@ -596,6 +651,12 @@ export async function claimOrder(
       return { ok: false, message: "Заказ уже взят или закрыт." };
     }
 
+    // Если заказ был на конкретного выбранного ПЗ админа — напоминаем другим (владелец всё равно может взять)
+    if (order.requested_admin_id && Number(order.requested_admin_id) !== actorId && !isOwner) {
+      await client.query("ROLLBACK");
+      return { ok: false, message: "ПЗ вызвал другого конкретного админа." };
+    }
+
     isFallbackTake = Boolean(order.main_admin_id) && Number(order.main_admin_id) !== actorId;
 
     if (isFallbackTake) {
@@ -617,13 +678,14 @@ export async function claimOrder(
     client.release();
   }
 
+  // Закрепляем нового админа за ПЗ, НЕ удаляя остальных его админов!
   if (isFallbackTake) {
     await ensureTempPin(Number(order.client_id), actorId);
     const { rows: mainAdm } = await pool.query("SELECT display_name FROM admins WHERE telegram_id = $1", [order.main_admin_id]);
     await sendOperatorMessage(
       bot,
       Number(order.client_id),
-      `${mainAdm[0]?.display_name ?? "Ваш админ"} не отвечает, с вами ${admin.display_name}. ${mainAdm[0]?.display_name ?? "Основной админ"} остаётся вашим админом.`
+      `${mainAdm[0]?.display_name ?? "Ваш админ"} не отвечает, с вами ${admin.display_name}. ${mainAdm[0]?.display_name ?? "Основной админ"} остаётся в вашем списке админов.`
     );
   } else {
     await pool.query(
@@ -633,6 +695,8 @@ export async function claimOrder(
       [order.client_id, actorId]
     );
   }
+
+  await setClientActiveOrder(Number(order.client_id), orderId);
 
   if (order.group_chat_id) {
     if (order.topic_id) {
@@ -663,7 +727,7 @@ export async function claimOrder(
 export async function returnOrderToCall(bot: Bot, orderId: number, actorId: number): Promise<{ ok: boolean; message: string }> {
   const { rows } = await pool.query("SELECT * FROM orders WHERE id = $1", [orderId]);
   const order = rows[0];
-  if (!order || !["active", "close_requested"].includes(order.status)) {
+  if (!order || !["active", "close_requested", "change_requested"].includes(order.status)) {
     return { ok: false, message: "Заказ не активен" };
   }
 
@@ -686,6 +750,83 @@ export async function returnOrderToCall(bot: Bot, orderId: number, actorId: numb
   return { ok: true, message: "Заказ возвращён в созыв" };
 }
 
+// Текущий админ одобрил запрос ПЗ на смену админа!
+export async function approveAdminChange(bot: Bot, orderId: number, approvedByAdminId: number) {
+  const { rows } = await pool.query("SELECT * FROM orders WHERE id = $1", [orderId]);
+  const order = rows[0];
+  if (!order || order.status === "closed") return;
+
+  const oldAdminId = Number(order.temp_admin_id ?? order.main_admin_id ?? approvedByAdminId);
+  const clientId = Number(order.client_id);
+  const category: "chat" | "tarot" = order.category === "tarot" ? "tarot" : "chat";
+
+  await pool.query(
+    `UPDATE orders
+     SET status = 'closed', closed_at = NOW(), closed_by = $2, awaiting_review = FALSE
+     WHERE id = $1`,
+    [orderId, approvedByAdminId]
+  );
+
+  // Открепляем старого админа по этому диалогу, чтобы не вернуть клиента к нему же
+  await pool.query(
+    `UPDATE client_admins SET active = FALSE, deactivated_at = NOW()
+     WHERE client_id = $1 AND admin_id = $2 AND active = TRUE`,
+    [clientId, oldAdminId]
+  );
+
+  if (order.group_chat_id) {
+    await bot.api
+      .sendMessage(Number(order.group_chat_id), "🔄 Смена админа одобрена. Диалог передан в новый созыв.", {
+        message_thread_id: order.topic_id ? Number(order.topic_id) : undefined,
+      })
+      .catch(() => {});
+    if (order.topic_id) {
+      await bot.api
+        .editForumTopic(Number(order.group_chat_id), Number(order.topic_id), { name: "Смена админа" })
+        .catch(() => {});
+      await bot.api.closeForumTopic(Number(order.group_chat_id), Number(order.topic_id)).catch(() => {});
+    }
+  }
+
+  const settings = await ensureSettings();
+
+  // Собираем список админов, с которыми у ПЗ уже открыты другие диалоги + старый админ
+  const { rows: otherActive } = await pool.query(
+    `SELECT COALESCE(temp_admin_id, main_admin_id) AS aid
+     FROM orders
+     WHERE client_id = $1 AND status IN ('active', 'close_requested', 'change_requested')`,
+    [clientId]
+  );
+  const excludeIds = [oldAdminId, ...otherActive.map((r) => Number(r.aid)).filter(Boolean)];
+
+  if (settings.call_mode === "choose") {
+    await sendAdminTagPicker(
+      bot,
+      clientId,
+      category,
+      excludeIds,
+      "Текущий админ одобрил смену! Выберите нового админа по тегу ниже — созыв уйдёт именно ему:"
+    );
+  } else {
+    await sendOperatorMessage(
+      bot,
+      clientId,
+      "Текущий админ одобрил смену! Уже запускаем созыв для подбора нового админа."
+    );
+    await createOrderFlow(bot, {
+      clientId,
+      category,
+      excludedAdminId: oldAdminId,
+      notifyClient: false,
+    }).catch(async (e: any) => {
+      await sendOperatorMessage(bot, clientId, e?.message || "Не удалось создать новый заказ.");
+    });
+  }
+
+  await logAudit(approvedByAdminId, "admin", "order.change_approved", "order", orderId, { oldAdminId });
+  await emitEvent("order.closed", "all", { orderId, clientId, adminId: approvedByAdminId, reason: "admin_changed" });
+}
+
 const notifiedClosedOrders = new Set<number>();
 
 export async function closeOrder(bot: Bot, orderId: number, closedByAdminId: number) {
@@ -706,9 +847,14 @@ export async function closeOrder(bot: Bot, orderId: number, closedByAdminId: num
   notifiedClosedOrders.add(orderId);
   setTimeout(() => notifiedClosedOrders.delete(orderId), 60_000);
 
+  await pickNextActiveOrderForClient(Number(order.client_id));
   await releaseTempIfMainFreed(bot, closedByAdminId);
 
   const primaryAdminId = Number(order.temp_admin_id ?? order.main_admin_id ?? closedByAdminId);
+
+  // Награда +2 искры (✦) в Опорыша админа за завершённый диалог!
+  await pool.query("UPDATE pets SET sparks = LEAST(999, sparks + 2) WHERE owner_telegram_id = $1", [primaryAdminId]);
+
   await sendFarewellAndRateButton(bot, orderId, Number(order.client_id), primaryAdminId);
 
   if (order.group_chat_id) {

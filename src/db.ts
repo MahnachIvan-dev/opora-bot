@@ -13,6 +13,9 @@ export const pool = new Pool({
       : undefined,
 });
 
+export const DEFAULT_BOT_WELCOME =
+  "Добро пожаловать в Точку опоры 🧡\n\nЗдесь можно позвать живого собеседника или расклад таро. Профили друг друга скрыты, а мини-приложение всегда доступно по кнопке «Точка опоры» слева от поля ввода.";
+
 export interface AppSettings {
   owner_id: string;
   call_mode: "all" | "choose";
@@ -40,7 +43,15 @@ export interface AppSettings {
   weriti_connected_text: string | null;
   weriti_rated_text: string | null;
   weriti_thanks_text: string | null;
+  weriti_off_hours_text: string | null;
+  crisis_help_enabled: boolean;
   crisis_help_text: string | null;
+  shift_hours_enabled: boolean;
+  shift_start_hour: number;
+  shift_end_hour: number;
+  shift_tz_offset: number;
+  cast_default_rate: number;
+  cast_default_pin: boolean;
   bye_template_message_id: string | null;
   bye_template_text: string | null;
   bye_template_entities: any[] | null;
@@ -69,7 +80,15 @@ export async function ensureSchemaUpgrades() {
     ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS weriti_connected_text TEXT;
     ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS weriti_rated_text TEXT;
     ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS weriti_thanks_text TEXT;
+    ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS weriti_off_hours_text TEXT;
+    ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS crisis_help_enabled BOOLEAN NOT NULL DEFAULT TRUE;
     ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS crisis_help_text TEXT;
+    ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS shift_hours_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+    ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS shift_start_hour SMALLINT NOT NULL DEFAULT 9;
+    ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS shift_end_hour SMALLINT NOT NULL DEFAULT 23;
+    ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS shift_tz_offset SMALLINT NOT NULL DEFAULT 3;
+    ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS cast_default_rate SMALLINT NOT NULL DEFAULT 20;
+    ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS cast_default_pin BOOLEAN NOT NULL DEFAULT FALSE;
     ALTER TABLE app_settings ADD COLUMN IF NOT EXISTS streak_pauses_default INT NOT NULL DEFAULT 1;
     ALTER TABLE admins ADD COLUMN IF NOT EXISTS avatar_data_url TEXT;
     ALTER TABLE orders ADD COLUMN IF NOT EXISTS awaiting_review BOOLEAN NOT NULL DEFAULT FALSE;
@@ -79,6 +98,9 @@ export async function ensureSchemaUpgrades() {
       audience       TEXT NOT NULL CHECK (audience IN ('all', 'streak', 'admins')),
       text           TEXT NOT NULL,
       image_data_url TEXT,
+      pin_message    BOOLEAN NOT NULL DEFAULT FALSE,
+      rate_per_sec   SMALLINT NOT NULL DEFAULT 20,
+      scheduled_at   TIMESTAMPTZ,
       status         TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'sending', 'sent', 'failed')),
       sent_count     INT NOT NULL DEFAULT 0,
       failed_count   INT NOT NULL DEFAULT 0,
@@ -86,6 +108,10 @@ export async function ensureSchemaUpgrades() {
       created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       finished_at    TIMESTAMPTZ
     );
+
+    ALTER TABLE broadcasts ADD COLUMN IF NOT EXISTS pin_message BOOLEAN NOT NULL DEFAULT FALSE;
+    ALTER TABLE broadcasts ADD COLUMN IF NOT EXISTS rate_per_sec SMALLINT NOT NULL DEFAULT 20;
+    ALTER TABLE broadcasts ADD COLUMN IF NOT EXISTS scheduled_at TIMESTAMPTZ;
   `);
   schemaUpgraded = true;
 }
@@ -120,20 +146,20 @@ export async function ensureSettings(): Promise<AppSettings> {
       id, owner_id, storage_channel_id, project_channel_id,
       operator_name, operator_custom_emoji_id, operator_emoji_fallback,
       bot_welcome_text, weriti_wait_text, weriti_connected_text,
-      weriti_rated_text, weriti_thanks_text, crisis_help_text,
+      weriti_rated_text, weriti_thanks_text, weriti_off_hours_text,
+      crisis_help_enabled, crisis_help_text,
       bye_template_text, call_interval_sec, owner_takes_orders, snow_enabled
     )
     VALUES (
       1, $1, $2, $3,
       'Weriti', $4, '✨',
-      'Добро пожаловать в Точку опоры 🧡
-
-Здесь можно позвать живого собеседника или расклад таро. Ваша личность скрыта по умолчанию.',
+      $5,
       'Здравствуйте! Ожидайте, сейчас мы подберём вам админа.',
       'Приятного общения! Если захотите закрыть обращение, отправьте команду /close.',
       'Спасибо за оценку! Напишите короткий отзыв одним сообщением — он поможет нам стать лучше.',
       'Спасибо за ваш отзыв! Будем рады видеть вас снова.',
-      $5,
+      'Сейчас смена отдыхает. Мы получили ваше обращение и ответим, как только откроется смена.',
+      TRUE, $6,
       'Обращение закрыто. С вами был(а) {admin_name}. Оцените админа в мини-приложении по кнопке ниже.',
       60, TRUE, TRUE
     )
@@ -141,13 +167,21 @@ export async function ensureSettings(): Promise<AppSettings> {
     SET owner_id = EXCLUDED.owner_id,
         storage_channel_id = COALESCE(EXCLUDED.storage_channel_id, app_settings.storage_channel_id),
         project_channel_id = COALESCE(EXCLUDED.project_channel_id, app_settings.project_channel_id),
-        operator_custom_emoji_id = COALESCE(app_settings.operator_custom_emoji_id, EXCLUDED.operator_custom_emoji_id);
+        operator_custom_emoji_id = COALESCE(app_settings.operator_custom_emoji_id, EXCLUDED.operator_custom_emoji_id),
+        bot_welcome_text = COALESCE(app_settings.bot_welcome_text, EXCLUDED.bot_welcome_text),
+        weriti_wait_text = COALESCE(app_settings.weriti_wait_text, EXCLUDED.weriti_wait_text),
+        weriti_connected_text = COALESCE(app_settings.weriti_connected_text, EXCLUDED.weriti_connected_text),
+        weriti_rated_text = COALESCE(app_settings.weriti_rated_text, EXCLUDED.weriti_rated_text),
+        weriti_thanks_text = COALESCE(app_settings.weriti_thanks_text, EXCLUDED.weriti_thanks_text),
+        weriti_off_hours_text = COALESCE(app_settings.weriti_off_hours_text, EXCLUDED.weriti_off_hours_text),
+        crisis_help_text = COALESCE(app_settings.crisis_help_text, EXCLUDED.crisis_help_text);
     `,
     [
       config.ownerTelegramId,
       config.storageChannelId,
       config.projectChannelId,
       config.operatorCustomEmojiId || null,
+      DEFAULT_BOT_WELCOME,
       config.crisisHelpText,
     ]
   );
@@ -159,6 +193,19 @@ export async function ensureSettings(): Promise<AppSettings> {
 
   const { rows } = await pool.query<AppSettings>("SELECT * FROM app_settings WHERE id = 1");
   return rows[0];
+}
+
+export function isWithinShiftHours(settings: AppSettings): boolean {
+  if (!settings.shift_hours_enabled) return true;
+  const now = new Date();
+  const offset = Number(settings.shift_tz_offset ?? 3);
+  const localHour = (now.getUTCHours() + offset + 24) % 24;
+  const start = Number(settings.shift_start_hour ?? 9);
+  const end = Number(settings.shift_end_hour ?? 23);
+  if (start <= end) {
+    return localHour >= start && localHour < end;
+  }
+  return localHour >= start || localHour < end;
 }
 
 export async function isStaff(telegramId: number): Promise<{ isOwner: boolean; isAdmin: boolean }> {

@@ -44,17 +44,11 @@ export async function startPgListener(bot: Bot) {
       return;
     }
 
-    // 1. Рассылаем всем SSE-клиентам мгновенно
-    const frame = `id: ${parsed.id}
-event: ${parsed.eventType}
-data: ${JSON.stringify(parsed)}
-
-`;
+    const frame = `id: ${parsed.id}\nevent: ${parsed.eventType}\ndata: ${JSON.stringify(parsed)}\n\n`;
     for (const c of sseClients) {
       c.res.write(frame);
     }
 
-    // 2. Мост БД -> Бот: если мини-приложение создало действие без прямого доступа к BOT_INTERNAL_URL, бот исполняет его сам!
     try {
       const p = parsed.payload || {};
       if (parsed.eventType === "order.created_web" && p.orderId) {
@@ -72,7 +66,15 @@ data: ${JSON.stringify(parsed)}
       } else if (parsed.eventType === "broadcast.requested" && p.broadcastId) {
         await executeBroadcast(bot, Number(p.broadcastId));
       } else if (parsed.eventType === "backup.requested_web") {
-        await runBackup(bot, "manual", p.ownerId ? Number(p.ownerId) : undefined);
+        const res = await runBackup(bot, "manual", p.ownerId ? Number(p.ownerId) : undefined);
+        if (p.ownerId) {
+          await bot.api
+            .sendMessage(
+              Number(p.ownerId),
+              `✅ Ручной бэкап отправлен в канал-склад (${(res.sizeBytes / 1024).toFixed(1)} КБ).`
+            )
+            .catch(() => {});
+        }
       }
     } catch (err) {
       console.error("[pg-bridge] error handling event:", parsed.eventType, err);
@@ -132,7 +134,7 @@ export function startHttpServer(bot: Bot) {
 
     if (url.pathname === "/health" || url.pathname === "/") {
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, service: "opora-bot", version: "4.0.0" }));
+      res.end(JSON.stringify({ ok: true, service: "opora-bot", version: "5.0.0" }));
       return;
     }
 
@@ -147,9 +149,7 @@ export function startHttpServer(bot: Bot) {
         "Cache-Control": "no-cache, no-transform",
         Connection: "keep-alive",
       });
-      res.write(": connected
-
-");
+      res.write(": connected\n\n");
 
       const lastEventId = Number(req.headers["last-event-id"] ?? url.searchParams.get("lastEventId") ?? 0);
       if (lastEventId > 0) {
@@ -167,11 +167,7 @@ export function startHttpServer(bot: Bot) {
             payload: r.payload,
             createdAt: r.created_at,
           };
-          res.write(`id: ${data.id}
-event: ${data.eventType}
-data: ${JSON.stringify(data)}
-
-`);
+          res.write(`id: ${data.id}\nevent: ${data.eventType}\ndata: ${JSON.stringify(data)}\n\n`);
         }
       }
 
@@ -179,9 +175,7 @@ data: ${JSON.stringify(data)}
       sseClients.add(client);
 
       const ping = setInterval(() => {
-        res.write(": ping
-
-");
+        res.write(": ping\n\n");
       }, 15_000);
 
       req.on("close", () => {
@@ -229,6 +223,14 @@ data: ${JSON.stringify(data)}
 
         if (url.pathname === "/internal/backup") {
           const result = await runBackup(bot, "manual", body.ownerId ? Number(body.ownerId) : undefined);
+          if (body.ownerId) {
+            await bot.api
+              .sendMessage(
+                Number(body.ownerId),
+                `✅ Ручной бэкап отправлен в канал-склад (${(result.sizeBytes / 1024).toFixed(1)} КБ).`
+              )
+              .catch(() => {});
+          }
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ ok: true, ...result }));
           return;

@@ -1,9 +1,16 @@
 import { Bot, InlineKeyboard, InputFile } from "grammy";
 import { config } from "./config.js";
-import { pool, ensureSettings, ensureOwnerAdminRow, emitEvent, logAudit, AppSettings } from "./db.js";
+import {
+  pool,
+  ensureSettings,
+  ensureOwnerAdminRow,
+  emitEvent,
+  logAudit,
+  AppSettings,
+  isWithinShiftHours,
+} from "./db.js";
 import { getClientBestStreak } from "./streak.js";
 
-// Формирует сообщение с жирной подписью «Оператор [премиум-эмодзи] Weriti» (с правильными UTF-16 offset/length)
 export function buildOperatorMessage(text: string, settings: AppSettings) {
   const opName = (settings.operator_name || "Weriti").trim();
   const emoji = settings.operator_emoji_fallback || "✨";
@@ -11,13 +18,9 @@ export function buildOperatorMessage(text: string, settings: AppSettings) {
 
   const prefix = "Оператор ";
   const header = `${prefix}${emoji} ${opName}`;
-  const full = `${header}
+  const full = `${header}\n\n${text}`;
 
-${text}`;
-
-  const entities: any[] = [
-    { type: "bold", offset: 0, length: header.length },
-  ];
+  const entities: any[] = [{ type: "bold", offset: 0, length: header.length }];
 
   if (customEmojiId) {
     entities.push({
@@ -45,7 +48,6 @@ export async function sendOperatorMessage(
       reply_markup: extra?.reply_markup,
     });
   } catch (err) {
-    // Если вдруг custom_emoji_id невалидный или премиум истёк — отправляем без custom_emoji, чтобы клиент всегда получил ответ
     console.warn("[weriti] fallback without custom_emoji:", err);
     const plainEntities = msg.entities.filter((e) => e.type !== "custom_emoji");
     await bot.api
@@ -229,10 +231,8 @@ export function buildActiveTopicKeyboard(orderId: number) {
     .text("🔄 Вернуть в созыв", `return_order:${orderId}`);
 }
 
-// Защита от двойной инициализации одного и того же заказа (например, из /internal/order и PG LISTEN одновременно)
 const initializingOrders = new Set<number>();
 
-// Создаёт тему в рабочей группе, закрепляет карточку, уведомляет клиента от Weriti и запускает созыв
 export async function setupTopicAndNotifyForOrder(bot: Bot, orderId: number, notifyClient = true) {
   if (initializingOrders.has(orderId)) return;
   initializingOrders.add(orderId);
@@ -251,7 +251,7 @@ export async function setupTopicAndNotifyForOrder(bot: Bot, orderId: number, not
 
     const settings = await ensureSettings();
     const category: "chat" | "tarot" = order.category === "tarot" ? "tarot" : "chat";
-    let groupChatId = order.group_chat_id ? Number(order.group_chat_id) : await pickWorkGroup(category);
+    const groupChatId = order.group_chat_id ? Number(order.group_chat_id) : await pickWorkGroup(category);
 
     if (!groupChatId) {
       await bot.api
@@ -263,7 +263,6 @@ export async function setupTopicAndNotifyForOrder(bot: Bot, orderId: number, not
       return;
     }
 
-    // Определяем название темы
     let topicTitle = `Заказ • ${category === "tarot" ? "Таро" : "Общение"}`;
     const activeAdminId = order.temp_admin_id ?? order.main_admin_id ?? order.requested_admin_id;
     if (activeAdminId) {
@@ -283,11 +282,7 @@ export async function setupTopicAndNotifyForOrder(bot: Bot, orderId: number, not
       await bot.api
         .sendMessage(
           Number(settings.owner_id),
-          `⚠️ Не удалось создать тему для заказа #${order.id} в группе (${err?.description || err?.message}).
-
-Проверьте два пункта в настройках рабочей группы:
-1) Включены «Темы» (Forum);
-2) Бот назначен администратором с правом «Управление темами».`
+          `⚠️ Не удалось создать тему для заказа #${order.id} в группе (${err?.description || err?.message}).\n\nПроверьте два пункта в настройках рабочей группы:\n1) Включены «Темы» (Forum);\n2) Бот назначен администратором с правом «Управление темами».`
         )
         .catch(() => {});
     }
@@ -300,11 +295,10 @@ export async function setupTopicAndNotifyForOrder(bot: Bot, orderId: number, not
       `📌 Заказ #${order.id}${order.is_priority ? " 🔥 (Ранний созыв)" : ""}${order.is_golden_topic ? " ⭐ (Золотая тема)" : ""}`,
       `Категория: ${category === "tarot" ? "Таро" : "Общение"}`,
       `Клиент: ${clientInfo}`,
-      order.temp_admin_id ? `Режим: Подмена (основной занят)` : order.is_direct ? `Режим: Прямое обращение к своему админу` : "",
+      order.temp_admin_id ? "Режим: Подмена (основной занят)" : order.is_direct ? "Режим: Прямое обращение к своему админу" : "",
     ]
       .filter(Boolean)
-      .join("
-");
+      .join("\n");
 
     const cardKb =
       order.status === "active"
@@ -323,10 +317,20 @@ export async function setupTopicAndNotifyForOrder(bot: Bot, orderId: number, not
       [order.id, groupChatId, topicId, cardMsg.message_id]
     );
 
+    const onShift = isWithinShiftHours(settings);
+
     if (notifyClient) {
-      const waitText =
-        settings.weriti_wait_text || "Здравствуйте! Ожидайте, сейчас мы подберём вам админа.";
-      await sendOperatorMessage(bot, Number(order.client_id), waitText);
+      if (!onShift && order.status !== "active") {
+        await sendOperatorMessage(
+          bot,
+          Number(order.client_id),
+          settings.weriti_off_hours_text ||
+            "Сейчас смена отдыхает. Мы получили ваше обращение и ответим, как только откроется смена."
+        );
+      } else {
+        const waitText = settings.weriti_wait_text || "Здравствуйте! Ожидайте, сейчас мы подберём вам админа.";
+        await sendOperatorMessage(bot, Number(order.client_id), waitText);
+      }
     }
 
     if (order.status === "active") {
@@ -352,8 +356,10 @@ export async function setupTopicAndNotifyForOrder(bot: Bot, orderId: number, not
           message_thread_id: topicId ?? undefined,
         })
         .catch(() => {});
-    } else {
+    } else if (onShift) {
       await sendCallPing(bot, Number(order.id));
+    } else {
+      await pool.query("UPDATE orders SET status = 'queued' WHERE id = $1", [order.id]);
     }
   } finally {
     initializingOrders.delete(orderId);
@@ -392,7 +398,6 @@ export async function createOrderFlow(
     return existing[0];
   }
 
-  const settings = await ensureSettings();
   const bestStreak = await getClientBestStreak(clientId);
   const isPriority = bestStreak >= 3;
   const isGolden = bestStreak >= 30;
@@ -504,6 +509,8 @@ export async function ensureTempPin(clientId: number, tempAdminId: number) {
 
 export async function sendCallPing(bot: Bot, orderId: number) {
   const settings = await ensureSettings();
+  if (!isWithinShiftHours(settings)) return;
+
   const { rows } = await pool.query("SELECT * FROM orders WHERE id = $1", [orderId]);
   const order = rows[0];
   if (!order || order.status !== "calling" || !order.group_chat_id) return;
@@ -540,8 +547,7 @@ export async function sendCallPing(bot: Bot, orderId: number) {
 
   const pingText =
     tags.length > 0
-      ? `🔔 Созыв ${nextCall}/${settings.call_count} (интервал ${intervalLabel}) · Заказ #${order.id} (${order.category === "tarot" ? "Таро" : "Общение"})
-${tags.join(" ")}`
+      ? `🔔 Созыв ${nextCall}/${settings.call_count} (интервал ${intervalLabel}) · Заказ #${order.id} (${order.category === "tarot" ? "Таро" : "Общение"})\n${tags.join(" ")}`
       : `🔔 Созыв ${nextCall}/${settings.call_count} · Заказ #${order.id} (${order.category === "tarot" ? "Таро" : "Общение"}) — свободных админов нет, но владелец или любой свободный может взять.`;
 
   const kb = new InlineKeyboard().text("✋ Взять заказ", `claim_order:${order.id}`);
@@ -565,7 +571,6 @@ export async function claimOrder(
   const settings = await ensureSettings();
   const isOwner = Number(settings.owner_id) === actorId;
 
-  // Владелец ВСЕГДА может брать заказы — даже если он скрыт с витрины, создаём/находим его строку в admins
   if (isOwner) {
     await ensureOwnerAdminRow(actorFrom);
   }
@@ -577,7 +582,7 @@ export async function claimOrder(
     [actorId]
   );
   const admin = adminRows[0];
-  if (!admin) return { ok: false, message: "Кнопка только для админов из команды" };
+  if (!admin) return { ok: false, message: "Кнопка только для админов" };
 
   const client = await pool.connect();
   let order: any;
@@ -782,8 +787,7 @@ export async function finalizeTopicWithRating(bot: Bot, orderId: number) {
   }
 
   await bot.api
-    .sendMessage(Number(order.group_chat_id), lines.join("
-"), {
+    .sendMessage(Number(order.group_chat_id), lines.join("\n"), {
       message_thread_id: order.topic_id ? Number(order.topic_id) : undefined,
     })
     .catch(() => {});
@@ -798,10 +802,11 @@ export async function finalizeTopicWithRating(bot: Bot, orderId: number) {
   }
 }
 
-// Выполнение рассылки (из мини-приложения или бота)
 export async function executeBroadcast(bot: Bot, broadcastId: number) {
   const { rows } = await pool.query(
-    `UPDATE broadcasts SET status = 'sending' WHERE id = $1 AND status = 'pending' RETURNING *`,
+    `UPDATE broadcasts SET status = 'sending'
+     WHERE id = $1 AND status = 'pending' AND (scheduled_at IS NULL OR scheduled_at <= NOW())
+     RETURNING *`,
     [broadcastId]
   );
   const b = rows[0];
@@ -827,20 +832,25 @@ export async function executeBroadcast(bot: Bot, broadcastId: number) {
     } catch {}
   }
 
+  const ratePerSec = Math.min(30, Math.max(1, Number(b.rate_per_sec || 20)));
+  const delayMs = Math.ceil(1000 / ratePerSec);
+  const shouldPin = Boolean(b.pin_message);
+
   let sent = 0;
   let failed = 0;
   for (const uid of recipients) {
     try {
-      if (imgBuffer) {
-        await bot.api.sendPhoto(uid, new InputFile(imgBuffer, "opora.jpg"), { caption: b.text });
-      } else {
-        await bot.api.sendMessage(uid, b.text);
+      const msg = imgBuffer
+        ? await bot.api.sendPhoto(uid, new InputFile(imgBuffer, "opora.jpg"), { caption: b.text })
+        : await bot.api.sendMessage(uid, b.text);
+      if (shouldPin && msg?.message_id) {
+        await bot.api.pinChatMessage(uid, msg.message_id, { disable_notification: true }).catch(() => {});
       }
       sent++;
     } catch {
       failed++;
     }
-    await new Promise((r) => setTimeout(r, 45));
+    await new Promise((r) => setTimeout(r, delayMs));
   }
 
   await pool.query(
@@ -852,6 +862,8 @@ export async function executeBroadcast(bot: Bot, broadcastId: number) {
     audience: b.audience,
     sent,
     failed,
+    pin: shouldPin,
+    ratePerSec,
   });
   await emitEvent("broadcast.updated", "owner", { id: broadcastId, sent, failed, status: "sent" });
 }

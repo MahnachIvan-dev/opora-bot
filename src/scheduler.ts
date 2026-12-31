@@ -1,6 +1,6 @@
 import cron from "node-cron";
 import { Bot } from "grammy";
-import { pool, ensureSettings, emitEvent } from "./db.js";
+import { pool, ensureSettings, emitEvent, isWithinShiftHours } from "./db.js";
 import {
   sendCallPing,
   getFreeAdmins,
@@ -13,10 +13,6 @@ import {
 import { runBackup } from "./backup.js";
 
 export function startScheduler(bot: Bot) {
-  // 1. Быстрая проверка каждые 10 секунд:
-  //    - заказы без созданной темы (если созданы с веба напрямую)
-  //    - отложенные рассылки из мини-приложения
-  //    - повторные созывы с учётом call_interval_sec
   const fastTimer = setInterval(async () => {
     try {
       const { rows: uninitOrders } = await pool.query(
@@ -31,30 +27,33 @@ export function startScheduler(bot: Bot) {
       }
 
       const { rows: pendingBroadcasts } = await pool.query(
-        `SELECT id FROM broadcasts WHERE status = 'pending' ORDER BY id ASC LIMIT 2`
+        `SELECT id FROM broadcasts
+         WHERE status = 'pending' AND (scheduled_at IS NULL OR scheduled_at <= NOW())
+         ORDER BY id ASC LIMIT 2`
       );
       for (const b of pendingBroadcasts) {
         await executeBroadcast(bot, Number(b.id));
       }
 
       const settings = await ensureSettings();
-      const intervalSec = Math.max(15, Number(settings.call_interval_sec || 60));
-      const { rows } = await pool.query(
-        `SELECT id FROM orders
-         WHERE status = 'calling'
-           AND card_message_id IS NOT NULL
-           AND (last_call_at IS NULL OR last_call_at <= NOW() - ($1 || ' seconds')::interval)`,
-        [intervalSec]
-      );
-      for (const row of rows) {
-        await sendCallPing(bot, Number(row.id));
+      if (isWithinShiftHours(settings)) {
+        const intervalSec = Math.max(15, Number(settings.call_interval_sec || 60));
+        const { rows } = await pool.query(
+          `SELECT id FROM orders
+           WHERE status = 'calling'
+             AND card_message_id IS NOT NULL
+             AND (last_call_at IS NULL OR last_call_at <= NOW() - ($1 || ' seconds')::interval)`,
+          [intervalSec]
+        );
+        for (const row of rows) {
+          await sendCallPing(bot, Number(row.id));
+        }
       }
     } catch (e) {
       console.error("[scheduler:fast] error:", e);
     }
   }, 10_000);
 
-  // 2. Проверка quiet_hours и «подождать сутки» каждые 15 минут
   const quietTask = cron.schedule("*/15 * * * *", async () => {
     try {
       const settings = await ensureSettings();
@@ -159,7 +158,6 @@ export function startScheduler(bot: Bot) {
     }
   });
 
-  // 3. Очистка просроченных 5-минутных кодов групп
   const groupsTask = cron.schedule("* * * * *", async () => {
     try {
       await pool.query(
@@ -171,7 +169,6 @@ export function startScheduler(bot: Bot) {
     }
   });
 
-  // 4. Ежедневный бэкап в 03:00
   const dailyBackup = cron.schedule("0 3 * * *", async () => {
     try {
       await runBackup(bot, "daily");
@@ -180,7 +177,6 @@ export function startScheduler(bot: Bot) {
     }
   });
 
-  // 5. Еженедельный бэкап в воскресенье в 04:00
   const weeklyBackup = cron.schedule("0 4 * * 0", async () => {
     try {
       await runBackup(bot, "weekly");
